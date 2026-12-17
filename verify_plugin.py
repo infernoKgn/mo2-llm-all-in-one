@@ -27,6 +27,15 @@ import urllib.error
 import urllib.request
 from py_compile import compile as py_compile
 
+# P2-6: вывод проверок не должен зависеть от кодовой страницы консоли
+# (cp866/cp1251 роняют печать «→» и кириллицы); errors="replace"
+# исключит UnicodeEncodeError даже при пайпе в legacy-консоль.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 PLUGIN_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "mo2_llm_all_in_one.py"
 )
@@ -214,6 +223,8 @@ class QGroupBox(QWidget):
 
 
 class QLineEdit(QWidget):
+    EchoMode = _EnumNS()
+    Password = _Enum("QLineEdit.Password")
     SIGNALS = ("textChanged", "editingFinished", "returnPressed")
     def setText(self, v): self._text = v
     def text(self): return self._text
@@ -524,6 +535,9 @@ class QScrollArea(QWidget):
 class QDialog(QWidget):
     SIGNALS = ("finished",)
     def exec(self): return 0
+    def exec_(self): return 0
+    def accept(self): self._accepted = True
+    def reject(self): self._rejected = True
     def close(self): pass
     def setModal(self, v): pass
     def done(self, r): pass
@@ -655,6 +669,8 @@ def install_qt():
     core.QLocale = QLocale
     core.QEvent = QEvent
     core.QRect = QRect
+    # QObject нужен плагину из PyQt6.QtCore (строка импортов 78-80)
+    core.QObject = QObject
     gui = types.ModuleType("PyQt6.QtGui")
     gui.QKeySequence = QKeySequence
     gui.QShortcut = QShortcut
@@ -783,6 +799,9 @@ class Org:
     """Имитирует IModOrganizer: настройки + списки модов/плагинов."""
 
     ACTIVE = {"a.esp": True, "b.esp": False}
+    # P2-4: light-флаги из заголовка (isLightFlagged). По умолчанию все False —
+    # как у реального API для плагинов без light-флага.
+    LIGHT_FLAGS = {}
     # Состав fileTree для графа конфликтов: Shared.tex и textures/alpha.nif
     # принадлежат обоим модам -> 1 пара (Alpha побеждает Beta), 2 файла.
     # Аномалии из live-отчёта 2026-12-06: у Alpha дубль Shared.tex (два
@@ -840,6 +859,9 @@ class Org:
                 return 2 if Org.ACTIVE.get(plugin_name, False) else 1
             def loadOrder(self, plugin_name):
                 return 0 if plugin_name == "a.esp" else 1
+            def isLightFlagged(self, plugin_name):
+                # P2-4: реальный API читает light-флаг из заголовка плагина
+                return Org.LIGHT_FLAGS.get(plugin_name, False)
             def setState(self, *a):
                 Org.SET_STATE_CALLS.append(a)
             def setLoadOrder(self, order):
@@ -1109,6 +1131,114 @@ def logic_checks(m, plugin, dlg):
     except Exception as exc:
         check("агентский цикл останавливается по отмене", False, repr(exc))
 
+    # P0-1: мутирующие инструменты не видят LLM без явного разрешения
+    class _SpyLLM:
+        def __init__(self):
+            self.seen_tools = None
+        def chat(self, system, user, cancel=None, tools=None, history=None):
+            self.seen_tools = tools or []
+            return {"content": "ok"}
+
+    dlg.settings["auto_tools"] = True
+    dlg.settings["allow_write_tools"] = False
+    spy = _SpyLLM()
+    dlg.run_agent_loop("system", "q", max_steps=2, llm=spy)
+    names_off = [t["function"]["name"] for t in spy.seen_tools or []]
+    check("P0-1: allow_write_tools=False -> мутирующие инструменты скрыты от LLM",
+          not any(n.startswith("set_") for n in names_off) and len(names_off) > 3,
+          str(names_off)[:120])
+
+    dlg.settings["allow_write_tools"] = True
+    spy2 = _SpyLLM()
+    dlg.run_agent_loop("system", "q", max_steps=2, llm=spy2)
+    names_on = [t["function"]["name"] for t in spy2.seen_tools or []]
+    check("P0-1: allow_write_tools=True -> мутирующие инструменты видны",
+          {"set_mod_enabled", "set_plugin_enabled",
+           "set_plugin_load_order"} <= set(names_on),
+          str(names_on)[:120])
+    dlg.settings["allow_write_tools"] = False
+
+    # P1-9: единый messages — все tool-результаты в истории
+    check("P1-9: helper arguments для Ollama отдаёт объектом",
+          m.tool_call_arguments_payload({"a": 1}, "ollama") == {"a": 1}
+          and m.tool_call_arguments_payload("oops", "ollama") == {"_raw": "oops"},
+          "")
+    check("P1-9: helper arguments для OpenAI-совместимых отдаёт JSON-строкой",
+          m.tool_call_arguments_payload({"a": 1}, "openai") == '{"a": 1}'
+          and isinstance(m.tool_call_arguments_payload("oops", ""), str), "")
+
+    class _AgentSpyLLM:
+        provider = "openai"
+
+        def __init__(self):
+            self.step_no = 0
+            self.seen_history = []
+
+        def chat(self, system, user, cancel=None, tools=None, history=None):
+            self.seen_history.append(history or [])
+            self.step_no += 1
+            if self.step_no == 1:
+                return {"content": "делаю", "tool_calls": [
+                    {"id": "tc1", "name": "list_plugins", "arguments": {}},
+                    {"id": "tc2", "name": "list_plugins", "arguments": {}},
+                    {"id": "tc3", "name": "boom_tool", "arguments": {"x": 1}},
+                    {"id": "tc4", "name": "web_search",
+                     "arguments": {"query": "q"}},
+                ]}
+            return {"content": "готово", "tool_calls": []}
+
+    orig_tools_call = dlg.plugin.mcp.tools_call
+
+    def _patched_tools_call(server, name, args, cancel=None):
+        if name == "boom_tool":
+            raise RuntimeError("boom9")
+        if name == "web_search":
+            return [{"url": "https://example.test/page"}]
+        if name == "web_read":
+            return {"content": [{"type": "text", "text": "FAKE PAGE TEXT"}]}
+        return orig_tools_call(server, name, args, cancel=cancel)
+
+    dlg.plugin.mcp.tools_call = _patched_tools_call
+    try:
+        agent_llm = _AgentSpyLLM()
+        out9 = dlg.run_agent_loop("system", "q", max_steps=3, llm=agent_llm)
+    finally:
+        dlg.plugin.mcp.tools_call = orig_tools_call
+
+    check("P1-9: цикл доводит шаги до финального ответа",
+          isinstance(out9, str) and "готово" in out9, str(out9)[:80])
+    check("P1-9: первый шаг уходит без истории",
+          bool(agent_llm.seen_history) and agent_llm.seen_history[0] == [],
+          str(agent_llm.seen_history[:1])[:80])
+
+    hist9 = agent_llm.seen_history[-1] if agent_llm.seen_history else []
+    assistants9 = [msg for msg in hist9 if msg.get("role") == "assistant"]
+    toolmsgs9 = {msg.get("tool_call_id"): msg for msg in hist9
+                 if msg.get("role") == "tool"}
+    ids9 = [c["id"] for a in assistants9 for c in a.get("tool_calls", [])]
+    check("P1-9: один assistant на шаг со всем массивом tool_calls",
+          len(assistants9) == 1 and len(ids9) == 4,
+          f"assistants={len(assistants9)} ids={ids9}")
+    check("P1-9: все tool_call_id имеют пару tool-сообщение",
+          bool(ids9) and set(ids9) <= set(toolmsgs9) and len(toolmsgs9) == 4,
+          f"ids={ids9} paired={sorted(toolmsgs9)}")
+    check("P1-9: дубль помечается tool-сообщением пропуска",
+          toolmsgs9.get("tc2", {}).get("content")
+          == m.t("agent_tool_skipped", dlg._lang, name="list_plugins"),
+          str(toolmsgs9.get("tc2", {}).get("content"))[:80])
+    check("P1-9: ошибка инструмента уходит в tool-сообщение",
+          "boom9" in toolmsgs9.get("tc3", {}).get("content", ""),
+          str(toolmsgs9.get("tc3", {}).get("content"))[:80])
+    check("P1-9: авто-чтение web_search видно модели в tool-сообщении",
+          "FAKE PAGE TEXT" in toolmsgs9.get("tc4", {}).get("content", "")
+          and "[auto web_read" in toolmsgs9.get("tc4", {}).get("content", ""),
+          str(toolmsgs9.get("tc4", {}).get("content"))[:120])
+    args9 = [c["function"]["arguments"] for a in assistants9
+             for c in a.get("tool_calls", [])]
+    check("P1-9: arguments сериализованы по провайдеру (openai -> JSON-строка)",
+          all(isinstance(a, str) for a in args9)
+          and json.loads(args9[2]) == {"x": 1}, str(args9)[:120])
+
     rule_a = m.PolicyRule(signature="WEAP", operation="winner", priority=1)
     rule_b = m.PolicyRule(signature="ARMO", operation="forward", priority=2)
     pa = m.Policy(id="p1", name="Weapons", version="1.0", author="x",
@@ -1135,22 +1265,44 @@ def logic_checks(m, plugin, dlg):
                  description="", requires=[], rules=[
             m.PolicyRule(id="r1", signature="WEAP", operation="winner", priority=90),
             m.PolicyRule(id="r2", signature="ARMO", operation="forward", priority=50),
-            m.PolicyRule(id="r3", signature="NPC_", operation="forward_fields", priority=40),
+            m.PolicyRule(id="r3", signature="NPC_", operation="winner", priority=40),
             m.PolicyRule(id="r4", signature="FLOR", operation="pick_from", priority=30,
                          match={"winner": "a.esp"}),
-            m.PolicyRule(id="r5", signature="CONT", operation="delete", priority=20),
         ]),
     ], "OpsPatch")
     cyr_full = [ln for ln in full.splitlines() if set(ln) & CYR]
     check("Pascal-скрипт всех операций без кириллицы", not cyr_full, str(cyr_full[:3]))
-    check("delete реализован через SetIsDeleted(winner)",
-          "SetIsDeleted(winner, True)" in full and "gDeleted" in full, "")
-    check("delete не оставляет SKIP-заглушку",
-          "SKIP: delete is not implemented" not in full, "")
     check("policy-скрипт: защита от коллизий (SKIP copy)",
           "SKIP copy (collision)" in full and "SKIP copy (error)" in full, "")
-    check("Finalize считает deleted",
-          "deleted ' + IntToStr(gDeleted)" in full, "")
+    check("Finalize считает copied",
+          "copied ' + IntToStr(gCopied)" in full, "")
+    # P0-2: delete отклоняется компилятором и не оставляет следов в скрипте
+    try:
+        m.PolicyCompiler.compile([
+            m.Policy(id="del", name="del", version="1.0", author="",
+                     description="", rules=[
+                m.PolicyRule(id="d1", signature="CONT",
+                             operation="delete", priority=20),
+            ]),
+        ], "DelPatch")
+        check("compile отклоняет операцию delete", False, "нет исключения")
+    except ValueError:
+        check("compile отклоняет операцию delete", True)
+    check("delete не оставил следов в скрипте",
+          "SetIsDeleted" not in full and "gDeleted" not in full, "")
+    # P1-3: forward_fields отклоняется компилятором
+    try:
+        m.PolicyCompiler.compile([
+            m.Policy(id="ff", name="ff", version="1.0", author="",
+                     description="", rules=[
+                m.PolicyRule(id="f1", signature="NPC_",
+                             operation="forward_fields", priority=20),
+            ]),
+        ], "FFPatch")
+        check("compile отклоняет операцию forward_fields", False,
+              "нет исключения")
+    except ValueError:
+        check("compile отклоняет операцию forward_fields", True)
 
     gen = m.PatchGenerator.generate(patch_name="GenPatch",
                                     plugins=["a.esp", "b.esp"], output_dir=gen_dir)
@@ -1174,9 +1326,13 @@ def logic_checks(m, plugin, dlg):
     src_esl = io.open(gen_esl, encoding="utf-8").read()
     check("chat-генератор: make_esl -> SetIsESL",
           "SetIsESL(PatchFile, True)" in src_esl, "")
-    pol_esl = m.PolicyCompiler.compile([pa], "MyEslPatch.esl")
-    check("policy-компилятор: .esl имя -> SetIsESL",
-          "SetIsESL(gPatch, True)" in pol_esl, "")
+    # P1-13: ESL-флаг выводится только из make_esl, а не из суффикса ввода
+    pol_esl = m.PolicyCompiler.compile([pa], "MyEslPatch", make_esl=True)
+    check("policy-компилятор: make_esl=True -> SetIsESL и имя .esl",
+          "SetIsESL(gPatch, True)" in pol_esl and "MyEslPatch.esl" in pol_esl, "")
+    check("P1-13: 'Test.esp' + make_esl -> 'Test.esl'",
+          m.safe_patch_file_name("Test.esp", make_esl=True) == "Test.esl",
+          m.safe_patch_file_name("Test.esp", make_esl=True))
     check("policy-компилятор: .esp без SetIsESL",
           "SetIsESL" not in m.PolicyCompiler.compile([pa], "MyEspPatch"), "")
 
@@ -1359,6 +1515,17 @@ def surface_checks(m):
     Org.SET_STATE_CALLS.clear()
     Org.LOAD_ORDER_CALLS.clear()
 
+    # P0-1: tools/list помечает мутирующие инструменты аннотацией
+    mutating = [t for t in tools.get("tools", [])
+                if (t.get("annotations") or {}).get("destructiveHint")]
+    check("P0-1: tools/list помечает мутирующие инструменты",
+          sorted(t["name"] for t in mutating)
+          == ["set_mod_enabled", "set_plugin_enabled", "set_plugin_load_order"],
+          str(sorted(t["name"] for t in mutating)))
+
+    # P0-1: в тесте подтверждение — авто-разрешение
+    plugin.dialog.confirm_mutating_tool = lambda name, args: True
+
     def _tool_text(res):
         if isinstance(res, dict) and res.get("content"):
             return res["content"][0].get("text", "")
@@ -1388,6 +1555,90 @@ def surface_checks(m):
     check("MCP set_plugin_load_order -> setLoadOrder полным списком (probe4: арность 1)",
           Org.LOAD_ORDER_CALLS and Org.LOAD_ORDER_CALLS[-1] == ["b.esp", "a.esp"],
           str(Org.LOAD_ORDER_CALLS[-1:]))
+
+    # P0-1: отказ подтверждения -> isError, состояние не меняется
+    class _DenyDialog:
+        def confirm_mutating_tool(self, name, args):
+            return False
+    saved_dialog = plugin.dialog
+    plugin.dialog = _DenyDialog()
+    Org.SET_ACTIVE_CALLS.clear()
+    denied = plugin.mcp.tools_call(m.EMBEDDED_SERVER_NAME, "set_mod_enabled",
+                                   {"name": "Alpha", "enabled": True})
+    check("P0-1: отказ подтверждения -> isError и состояние не изменено",
+          isinstance(denied, dict) and denied.get("isError")
+          and not Org.SET_ACTIVE_CALLS,
+          str(denied)[:120] + " " + str(Org.SET_ACTIVE_CALLS[-1:]))
+
+    # P0-1: нет диалога -> fail-closed
+    plugin.dialog = None
+    denied2 = plugin.mcp.tools_call(m.EMBEDDED_SERVER_NAME, "set_plugin_enabled",
+                                    {"name": "b.esp", "enabled": True})
+    check("P0-1: без диалога мутирующий вызов отклонён (fail-closed)",
+          isinstance(denied2, dict) and denied2.get("isError"), str(denied2)[:120])
+    plugin.dialog = saved_dialog
+
+    # Идея 5: безопасный режим — muтирующий вызов отклоняется ДО диалога
+    # подтверждения, даже когда confirm_mutating_tool разрешает всё.
+    plugin.dialog.settings["safe_mode"] = True
+    Org.SET_ACTIVE_CALLS.clear()
+    safe_denied = plugin.mcp.tools_call(m.EMBEDDED_SERVER_NAME, "set_mod_enabled",
+                                        {"name": "Alpha", "enabled": True})
+    check("Идея 5: safe_mode отклоняет muтирующий вызов без диалога",
+          isinstance(safe_denied, dict) and safe_denied.get("isError")
+          and "safe mode" in str(safe_denied).lower()
+          and not Org.SET_ACTIVE_CALLS,
+          str(safe_denied)[:160] + " " + str(Org.SET_ACTIVE_CALLS[-1:]))
+    ro_ok = plugin.mcp.tools_call(m.EMBEDDED_SERVER_NAME, "list_mods", {})
+    check("Идея 5: safe_mode не трогает read-only инструменты",
+          not (isinstance(ro_ok, dict) and ro_ok.get("isError")), str(ro_ok)[:120])
+    plugin.dialog.settings["safe_mode"] = False
+
+    # Идея 14: бюджет контекста — старые tool-ходы режутся целыми группами
+    budget_msgs = [
+        {"role": "system", "content": "s" * 40},
+        {"role": "user", "content": "u" * 40},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "x" * 4000},
+        {"role": "assistant", "content": "done"},
+    ]
+    saved_budget = plugin.dialog.settings.get("context_token_budget")
+    plugin.dialog.settings["context_token_budget"] = 300
+    trimmed = plugin.dialog._enforce_context_budget(list(budget_msgs))
+    check("Идея 14: бюджет режет старые tool-группы целиком",
+          len(trimmed) == 3 and trimmed[0]["role"] == "system"
+          and trimmed[1]["role"] == "user" and trimmed[-1]["role"] == "assistant"
+          and all(mm.get("role") != "tool" for mm in trimmed),
+          str([mm.get("role") for mm in trimmed]))
+    plugin.dialog.settings["context_token_budget"] = 6000
+    kept = plugin.dialog._enforce_context_budget(list(budget_msgs))
+    check("Идея 14: в пределах бюджета ничего не режется",
+          len(kept) == 5, str(len(kept)))
+    if saved_budget is None:
+        plugin.dialog.settings.pop("context_token_budget", None)
+    else:
+        plugin.dialog.settings["context_token_budget"] = saved_budget
+
+    # Идея 13: пер-мод кэш обходов — неизменённые моды не обходятся заново
+    et = plugin.embedded_tools
+    et._mod_walk_cache = {}
+    p1, n1, s1 = et._mod_file_paths("Alpha")
+    check("Идея 13: первый обход пишет пер-мод кэш",
+          "Alpha" in et._mod_walk_cache and len(p1) > 0, str(len(p1)))
+    saved_alpha_files = dict(Org.MOD_FILES)
+    Org.MOD_FILES["Alpha"] = [("Data/CHANGED.esp", True)]
+    p2, n2, s2 = et._mod_file_paths("Alpha")
+    check("Идея 13: повторный вызов читает кэш, а не обходит заново",
+          p2 == p1 and p2 != ["Data/CHANGED.esp"],
+          str(p2[:3]) + " vs " + str(p1[:3]))
+    p3, n3, s3 = et._mod_file_paths("Alpha", force=True)
+    check("Идея 13: force=True обходит пер-мод кэш",
+          p3 == ["Data/CHANGED.esp"], str(p3))
+    Org.MOD_FILES.update(saved_alpha_files)
+    et._mod_walk_cache = {}
+    et._conflicts_cache = None
 
     res = plugin.mcp.tools_call(m.EMBEDDED_SERVER_NAME, "mod_conflicts", {})
     txt = _tool_text(res)
@@ -1564,6 +1815,17 @@ def hygiene_lints(m):
     cjk = [ln for ln, line in enumerate(lines, 1) if re.search(r"[\u4e00-\u9fff]", line)]
     check("нет CJK-символов в исходнике", not cjk, str(cjk[:3]))
 
+    # P2-5: мёртвый код удалён, версия — из единственного источника
+    src = "\n".join(lines)
+    check("P2-5: нет мёртвых методов (plugin_edit/patch_log/load_selected_plugins/generate_patch)",
+          "def load_selected_plugins" not in src
+          and "def generate_patch" not in src
+          and "self.patch_log" not in src
+          and "self.plugin_edit" not in src, "")
+    check("P2-5: version() берётся из VERSION, не литерал",
+          "mobase.VersionInfo(2, 3, 0)" not in src
+          and "VERSION.split" in src, "")
+
     doc_dir = os.path.dirname(PLUGIN_PATH)
     audit = os.path.join(doc_dir, "AUDIT_BUGS.md")
     plan = os.path.join(doc_dir, "LOCALIZATION_PLAN.md")
@@ -1587,6 +1849,13 @@ def hygiene_lints(m):
         check("план локализации: число ключей совпадает с фактом",
               claimed2 == [str(total)], str(claimed2) + " vs " + str(total))
         check("план локализации: нет CJK", not re.search(r"[\u4e00-\u9fff]", plan_txt), "")
+
+    # P2-6: сам verify-скрипт не должен падать на legacy-кодовой странице
+    vp_path = os.path.join(doc_dir, "verify_plugin.py")
+    if os.path.exists(vp_path):
+        vp_txt = io.open(vp_path, encoding="utf-8").read()
+        check("verify_plugin: reconfigure utf-8 для stdout/stderr (P2-6)",
+              'reconfigure(encoding="utf-8", errors="replace")' in vp_txt, "")
 
 
 
@@ -1787,6 +2056,60 @@ def mcp_v23_checks(m, plugin, dialog) -> None:
     order2 = plugin.embedded_tools._plugin_order({"include_inactive": True})
     check("mcp v2.3: plugin_order неактивные включаются",
           len(order2.get("inactive", [])) == 1, str(order2)[:140])
+
+    # P2-4: light-флаг из заголовка плагина, а не из расширения
+    # (.esp с ESL-флагом — ESPFE-случай из аудита)
+    Org.LIGHT_FLAGS["a.esp"] = True
+    order3 = plugin.embedded_tools._plugin_order({})
+    item3 = order3["order"][0]
+    check("P2-4: .esp с light-флагом в заголовке помечен is_light",
+          item3.get("is_light") is True and item3.get("extension") == ".esp"
+          and item3.get("light_source") == "header", str(item3)[:140])
+    check("P2-4: light_count считается по заголовочным флагам",
+          order3.get("light_count") == 1, str(order3.get("light_count")))
+    Org.LIGHT_FLAGS["a.esp"] = False
+    order4 = plugin.embedded_tools._plugin_order({})
+    check("P2-4: .esp без light-флага не light",
+          order4["order"][0].get("is_light") is False
+          and order4.get("light_count") == 0, str(order4)[:140])
+
+    # P2-4: старый mobase без isLightFlagged — фолбэк на расширение
+    class _NoLightAPI:
+        def pluginList(self):
+            class PL2:
+                def pluginNames(self):
+                    return ["a.esp", "c.esl"]
+                def state(self, name):
+                    return 2 if name == "a.esp" else 1
+                def loadOrder(self, name):
+                    return 0 if name == "a.esp" else 1
+            return PL2()
+    orig_org = plugin.organizer
+    plugin.organizer = _NoLightAPI()
+    try:
+        order5 = plugin.embedded_tools._plugin_order({"include_inactive": True})
+    finally:
+        plugin.organizer = orig_org
+    items5 = {i["name"]: i for i in order5["order"] + order5.get("inactive", [])}
+    check("P2-4: фолбэк без API — .esl light, .esp не light",
+          items5.get("c.esl", {}).get("is_light") is True
+          and items5.get("c.esl", {}).get("light_source") == "extension"
+          and items5.get("a.esp", {}).get("is_light") is False,
+          str(order5)[:140])
+
+    # P2-4: контекст показывает light_flagged из заголовка
+    Org.LIGHT_FLAGS["a.esp"] = True
+    try:
+        ctx3 = dialog._build_enriched_context("which plugins are active?")
+    finally:
+        Org.LIGHT_FLAGS["a.esp"] = False
+    check("P2-4: контекст содержит light_flagged из заголовка",
+          "light_flagged=1 (from plugin headers)" in ctx3, ctx3[-300:])
+
+    src_p24 = open(PLUGIN_PATH, encoding="utf-8").read()
+    check("P2-4: промпт не утверждает, что light только .esl",
+          "refers ONLY to .esl" not in src_p24
+          and ".esl = LIGHT plugin (extension is .esl" not in src_p24, "")
 
     # desired-семантика: start ставит, stop снимает
     s = plugin.mcp.servers[emb]
@@ -2357,6 +2680,279 @@ def probe_status_checks(m, plugin, dialog):
           ("проанализирован" in text) or ("analyzed" in text), text[:80])
 
 
+def probe_fingerprint_checks(m, plugin, dialog):
+    """P1-11: отпечаток probe зависит от ПОРЯДКА загрузки (и игры/профиля);
+    кэш без отпечатка — безусловная устарелость; устаревший probe не даёт
+    LLM-автовыбору стартовать и не протекает в контекст LLM."""
+    from collections import Counter
+
+    tmp = _tmp("probe_fp")
+    cache = os.path.join(tmp, "probe_cache.json")
+    orig_path = dialog._probe_cache_path
+    orig_plugins = dialog.__dict__.get("active_plugins")
+    orig_struct = getattr(dialog, "probe_structured", None)
+    orig_conf = getattr(dialog, "probe_conflicts", None)
+    orig_stale = getattr(dialog, "_probe_stale", None)
+    try:
+        dialog._probe_cache_path = lambda: Path(cache)
+
+        # 1) перестановка плагинов обязана менять отпечаток
+        dialog.active_plugins = lambda: ["a.esp", "b.esp"]
+        fp1 = dialog._probe_fingerprint()
+        dialog.active_plugins = lambda: ["b.esp", "a.esp"]
+        fp2 = dialog._probe_fingerprint()
+        check("probe: смена порядка загрузки -> другой отпечаток",
+              fp1 != fp2, f"{fp1} vs {fp2}")
+
+        # 2) кэш без поля fingerprint = stale (раньше считался свежим)
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump({"meta": {"timestamp": "x", "pairs": 1},
+                       "structured": {"WEAP": {"A.esp": {"B.esp": 1}}}}, fh)
+        dialog._load_probe_cache()
+        check("probe: кэш без отпечатка -> stale", bool(dialog._probe_stale))
+
+        # 3) совпадающий отпечаток -> fresh
+        dialog.active_plugins = lambda: ["a.esp", "b.esp"]
+        fp = dialog._probe_fingerprint()
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump({"meta": {"timestamp": "x", "pairs": 1,
+                                "fingerprint": fp},
+                       "structured": {"WEAP": {"A.esp": {"B.esp": 1}}}}, fh)
+        dialog._load_probe_cache()
+        check("probe: совпадающий отпечаток -> fresh",
+              not dialog._probe_stale)
+
+        # 4) устаревший/отсутствующий probe -> автовыбор не стартует
+        os.remove(cache)
+        errs: list = []
+        started: list = []
+        orig_err = dialog.operation_error
+        orig_worker = dialog.start_worker
+        dialog.operation_error = lambda msg: errs.append(msg)
+        dialog.start_worker = lambda fn, cb: started.append((fn, cb))
+        try:
+            dialog._wizard_llm_autoselect()
+        finally:
+            dialog.operation_error = orig_err
+            dialog.start_worker = orig_worker
+        check("probe: stale-кэш -> LLM-автовыбор не стартует",
+              len(errs) == 1 and not started, repr((errs, started))[:140])
+
+        # 5) stale-конфликты не попадают в контекст LLM
+        #    (правила промпта сами содержат фразу CONFIRMED CONFLICTS,
+        #    поэтому проверяем конкретный заголовок блока данных)
+        dialog._probe_stale = True
+        dialog.probe_conflicts = Counter({("WEAP", "A.esp", "B.esp"): 2})
+        ctx_stale = dialog._build_enriched_context("какие конфликты?")
+        dialog._probe_stale = False
+        ctx_fresh = dialog._build_enriched_context("какие конфликты?")
+        block = "CONFIRMED CONFLICTS (from xEdit probe):"
+        check("probe: stale-конфликты исключены из контекста LLM",
+              block not in ctx_stale and block in ctx_fresh,
+              f"stale_has_block={block in ctx_stale} fresh_has_block={block in ctx_fresh}")
+    finally:
+        dialog._probe_cache_path = orig_path
+        if orig_plugins is None:
+            dialog.__dict__.pop("active_plugins", None)
+        else:
+            dialog.active_plugins = orig_plugins
+        dialog.probe_structured = orig_struct
+        dialog.probe_conflicts = orig_conf
+        dialog._probe_stale = orig_stale
+
+
+def ssrf_checks(m):
+    """P1-1: SSRF-валидатор — схема, порт, литеральный хост, DNS-ответы,
+    редиректы. Ни один из перечисленных URL не должен доходить до сокета."""
+
+    def rejects(url, **kw):
+        try:
+            m._validate_outbound_url(url, **kw)
+            return False, ""
+        except Exception as exc:
+            return True, type(exc).__name__
+
+    # 1) схема: только http/https
+    for url in ("file:///c:/secret.txt", "ftp://example.com/x",
+                "gopher://127.0.0.1/x", "data:text/html,hi"):
+        ok, why = rejects(url, resolve_dns=False)
+        check(f"SSRF: схема {url.split(':', 1)[0]} отклонена", ok, why)
+
+    # 2) порт: только 80/443; порт bridge 38291 и админ-порты отклоняются
+    for port in ("38291", "8080", "9000", "22", "3306"):
+        ok, why = rejects(f"http://example.com:{port}/x", resolve_dns=False)
+        check(f"SSRF: порт {port} отклонён", ok, why)
+
+    # 3) дефолтный порт и публичный литеральный хост — разрешены (без DNS)
+    ok, why = rejects("https://example.com/x", resolve_dns=False)
+    check("SSRF: публичный https без порта разрешён", not ok, why)
+    ok, why = rejects("http://93.184.216.34/x", resolve_dns=False)
+    check("SSRF: публичный IP-литерал разрешён", not ok, why)
+
+    # 4) литеральные приватные/loopback/link-local хосты (дефолтный порт 80)
+    for url in (
+        "http://localhost/x", "http://127.0.0.1/x", "http://127.1.2.3/x",
+        "http://10.0.0.5/x", "http://172.16.0.1/x", "http://192.168.0.1/x",
+        "http://169.254.169.254/latest/meta-data/", "http://[::1]/x",
+        "http://[fc00::1]/x", "http://[fe80::1]/x",
+        "http://[::ffff:127.0.0.1]/x", "http://0.0.0.0/x",
+        "http://foo.localhost/x", "http://router.local/x",
+        "http://nas.internal/x", "http://printer.home.arpa/x",
+    ):
+        ok, why = rejects(url, resolve_dns=False)
+        check(f"SSRF: литерал {url} отклонён", ok, why)
+
+    # 5) DNS-имя с приватным ответом (getaddrinfo подменён — без сети)
+    orig_getaddrinfo = m.socket.getaddrinfo
+    try:
+        m.socket.getaddrinfo = lambda *a, **k: [(2, 6, 17, "", ("127.0.0.1", 80))]
+        ok, why = rejects("https://attacker.example/x", resolve_dns=True)
+        check("SSRF: DNS -> 127.0.0.1 отклонён", ok, why)
+
+        m.socket.getaddrinfo = lambda *a, **k: [(2, 6, 17, "", ("169.254.169.254", 80))]
+        ok, why = rejects("https://metadata.example/x", resolve_dns=True)
+        check("SSRF: DNS -> 169.254.169.254 отклонён", ok, why)
+
+        # смешанный ответ: хотя бы один приватный адрес — URL отклоняется
+        m.socket.getaddrinfo = lambda *a, **k: [
+            (2, 6, 17, "", ("93.184.216.34", 80)),
+            (2, 6, 17, "", ("10.0.0.5", 80)),
+        ]
+        ok, why = rejects("https://mixed.example/x", resolve_dns=True)
+        check("SSRF: смешанный DNS (public+private) отклонён", ok, why)
+
+        # все адреса публичные — разрешено
+        m.socket.getaddrinfo = lambda *a, **k: [(2, 6, 17, "", ("93.184.216.34", 80))]
+        ok, why = rejects("https://public.example/x", resolve_dns=True)
+        check("SSRF: DNS -> public разрешён", not ok, why)
+
+        # сбой DNS — запрос отклоняется (HttpError), не падает
+        def _boom(*a, **k):
+            raise OSError("no such host")
+        m.socket.getaddrinfo = _boom
+        ok, why = rejects("https://nx.example/x", resolve_dns=True)
+        check("SSRF: сбой DNS отклонён", ok, why)
+    finally:
+        m.socket.getaddrinfo = orig_getaddrinfo
+
+    # 6) редирект: _NoPrivateRedirect блокирует hop на приватный адрес
+    handler = m._NoPrivateRedirect()
+    req = urllib.request.Request("https://example.com/start")
+    for target, label in (("http://127.0.0.1:38291/mcp", "bridge 38291"),
+                          ("http://[::1]/x", "::1"),
+                          ("http://169.254.169.254/x", "metadata")):
+        try:
+            handler.redirect_request(req, None, 302, "Found", None, target)
+            check(f"SSRF: редирект -> {label} заблокирован", False, "нет исключения")
+        except urllib.error.HTTPError as exc:
+            check(f"SSRF: редирект -> {label} заблокирован (403)",
+                  exc.code == 403, str(exc)[:80])
+        except Exception as exc:
+            check(f"SSRF: редирект -> {label} заблокирован", False, repr(exc))
+
+    # редирект на публичный адрес проходит валидатор (IP-литерал — без DNS)
+    try:
+        new_req = handler.redirect_request(
+            req, None, 302, "Found", None, "http://93.184.216.34/x")
+        check("SSRF: редирект -> public разрешён",
+              new_req is not None and "93.184.216.34" in new_req.full_url, "")
+    except Exception as exc:
+        check("SSRF: редирект -> public разрешён", False, repr(exc))
+
+    # 7) репродукция F2 из аудита: loopback не доходит до сокета
+    try:
+        m._http_request("http://127.0.0.1:9/secret")
+        check("SSRF: F2 репродукция (127.0.0.1:9) отклонена", False, "нет исключения")
+    except ValueError:
+        check("SSRF: F2 репродукция (127.0.0.1:9) отклонена", True, "")
+    except Exception as exc:
+        check("SSRF: F2 репродукция (127.0.0.1:9) отклонена", False, repr(exc))
+    try:
+        m._http_request("http://localhost:38291/mcp")
+        check("SSRF: localhost bridge отклонён", False, "нет исключения")
+    except ValueError:
+        check("SSRF: localhost bridge отклонён", True, "")
+    except Exception as exc:
+        check("SSRF: localhost bridge отклонён", False, repr(exc))
+
+
+def lifecycle_checks(m, plugin):
+    """P1-6: закрытие окна НЕ гасит сервисы; ensure_started() идемпотентно
+    поднимает bridge, watchdog и desired-серверы после повторного открытия."""
+    dlg = plugin.dialog
+
+    # 1) сервисы живы после init()
+    check("lifecycle: bridge поднят после init",
+          plugin.bridge.server is not None, "")
+    check("lifecycle: watchdog-поток жив",
+          getattr(plugin, "_mcp_watchdog_thread", None) is not None
+          and plugin._mcp_watchdog_thread.is_alive(), "")
+
+    # 2) closeEvent не трогает сервисы (раньше гасил все MCP и bridge)
+    class Event:
+        accepted = False
+        def accept(self): self.accepted = True
+        def ignore(self): self.accepted = False
+    ev = Event()
+    dlg.closeEvent(ev)
+    check("lifecycle: closeEvent принял событие", ev.accepted, "")
+    check("lifecycle: closeEvent не остановил bridge",
+          plugin.bridge.server is not None, "")
+    check("lifecycle: closeEvent не остановил watchdog",
+          not plugin._mcp_watchdog_stop.is_set(), "")
+
+    # 3) bridge «упал» -> ensure_started() восстанавливает
+    plugin.bridge.stop()
+    check("lifecycle: bridge остановлен (симуляция)",
+          plugin.bridge.server is None, "")
+    plugin.ensure_started()
+    check("lifecycle: ensure_started() поднял bridge обратно",
+          plugin.bridge.server is not None, "")
+
+    # 4) идемпотентность: второй вызов не создаёт второй поток/сервер
+    thread1 = plugin.bridge.thread
+    plugin.ensure_started()
+    check("lifecycle: ensure_started() идемпотентен",
+          plugin.bridge.thread is thread1
+          and plugin.bridge.server is not None, "")
+
+    # 5) внешний MCP с desired=True перезапускается ensure_started()
+    started_calls: list = []
+
+    class FakeServer:
+        name = "ext"
+        command = "fake-cmd"
+        desired = True
+        running = False
+
+    orig_start = plugin.mcp.start
+    plugin.mcp.servers["ext"] = FakeServer()
+    plugin.mcp.start = lambda name: started_calls.append(name)
+    try:
+        plugin.ensure_started()
+    finally:
+        plugin.mcp.start = orig_start
+        plugin.mcp.servers.pop("ext", None)
+    check("lifecycle: ensure_started перезапускает desired MCP",
+          started_calls == ["ext"], str(started_calls))
+
+    # 6) running-сервер не перезапускается (идемпотентность на уровне MCP)
+    started_calls.clear()
+
+    class RunningServer(FakeServer):
+        running = True
+
+    plugin.mcp.servers["ext"] = RunningServer()
+    plugin.mcp.start = lambda name: started_calls.append(name)
+    try:
+        plugin.ensure_started()
+    finally:
+        plugin.mcp.start = orig_start
+        plugin.mcp.servers.pop("ext", None)
+    check("lifecycle: running MCP не перезапускается",
+          started_calls == [], str(started_calls))
+
+
 def wizard_populate_checks(m, plugin, dialog):
     """_wizard_populate_categories не должен падать на НЕпустом отчёте:
     переменная цикла group_name затеняла модульную функцию group_name(group,
@@ -2442,7 +3038,7 @@ def desc_cascade_checks(m, plugin, dialog):
     orig_nexus = dialog._fetch_nexus_descriptions
     orig_web = dialog._fetch_web_descriptions
     try:
-        dialog._fetch_nexus_descriptions = lambda plugins: {}
+        dialog._fetch_nexus_descriptions = lambda plugins, cancel=None: {}
         dialog._fetch_web_descriptions = lambda plugins: {}
         res = dialog._gather_mod_descriptions(
             ["Skyrim.esm", "Dawnguard.esm", "SomeMod.esp"])
@@ -2457,27 +3053,42 @@ def desc_cascade_checks(m, plugin, dialog):
         dialog._fetch_nexus_descriptions = orig_nexus
         dialog._fetch_web_descriptions = orig_web
 
-    # 5. Нет описаний вообще → LLM не вызывается, причина показана
+    # 5. Нет описаний вообще → LLM выбирает по именам (P2-1):
+    #    причина — предупреждение в логе, а не фатальная ошибка
     errs: list = []
     started: list = []
     orig_err = dialog.operation_error
     orig_worker = dialog.start_worker
+    orig_make = dialog.__dict__.get("make_llm")
+    orig_log = dialog.policy_log
     orig_selected = getattr(dialog, "_llm_autoselect_selected", None)
     orig_conf = getattr(dialog, "_llm_autoselect_conflicts", None)
+    logs: list = []
     try:
         dialog.operation_error = lambda msg: errs.append(msg)
         dialog.start_worker = lambda fn, cb: started.append((fn, cb))
+        dialog.make_llm = lambda: types.SimpleNamespace(
+            chat=lambda *a, **k: "weapons | Skyrim.esm")
+        dialog.policy_log = types.SimpleNamespace(append=logs.append)
         dialog._llm_autoselect_selected = ["Skyrim.esm", "Dawnguard.esm"]
         dialog._llm_autoselect_conflicts = {
             "npcs": (2, {"Skyrim.esm": 1, "Dawnguard.esm": 1})}
         dialog._llm_autoselect_after_enrich({})
-        check("autoselect: без описаний LLM не вызывается",
-              not started, repr(started)[:140])
-        check("autoselect: причина показана (operation_error)",
-              len(errs) == 1 and "DDG" in errs[0], repr(errs)[:140])
+        check("autoselect: LLM вызывается даже без описаний (P2-1)",
+              len(started) == 1, repr(started)[:140])
+        check("autoselect: нет фатальной ошибки (operation_error)",
+              not errs, repr(errs)[:140])
+        warn = dialog.t("log_autoselect_names_only")
+        check("autoselect: причина показана в логе (предупреждение)",
+              warn in logs, repr(logs[-2:])[:140])
     finally:
         dialog.operation_error = orig_err
         dialog.start_worker = orig_worker
+        dialog.policy_log = orig_log
+        if orig_make is None:
+            dialog.__dict__.pop("make_llm", None)
+        else:
+            dialog.make_llm = orig_make
         dialog._llm_autoselect_selected = orig_selected
         dialog._llm_autoselect_conflicts = orig_conf
 
@@ -2569,7 +3180,7 @@ def desc_source_checks(m, plugin, dialog):
     try:
         dialog._desc_cache = {}
         dialog._desc_lock = _th.Lock()
-        dialog._fetch_nexus_descriptions = lambda ms: {}
+        dialog._fetch_nexus_descriptions = lambda ms, cancel=None: {}
         dialog._fetch_web_descriptions = lambda ms: {}
         dialog.policy_log.clear()
 
@@ -2633,6 +3244,8 @@ def autoselect_apply_checks(m, plugin, dialog):
     orig_sel = getattr(dialog, "_llm_autoselect_selected", None)
     orig_conf = getattr(dialog, "_llm_autoselect_conflicts", None)
     orig_log = dialog.policy_log.widget.toPlainText()
+    orig_confirm = dialog._confirm_autoselect_changes
+    captured_changes: list = []
     try:
         dialog.wizard_tree = tree
         dialog._llm_autoselect_selected = ["Skyrim.esm", "SR01HP.esp"]
@@ -2641,6 +3254,9 @@ def autoselect_apply_checks(m, plugin, dialog):
             "misc": (1, {"Skyrim.esm": 1}),
         }
         dialog.policy_log.clear()
+        # Идея 15: подтверждение подменяем — тест без Qt-диалога
+        dialog._confirm_autoselect_changes = (
+            lambda changes: (captured_changes.extend(changes), True)[1])
 
         # A: валидная категория применена, выдуманная отклонена с заметкой
         dialog._llm_autoselect_apply(
@@ -2648,6 +3264,9 @@ def autoselect_apply_checks(m, plugin, dialog):
             "weapons | Skyrim.esm | not in conflicts")
         check("apply: валидная категория применена к дереву",
               combo.currentData() == "SR01HP.esp", repr(combo.currentData()))
+        check("Идея 15: список изменений перед применением",
+              any(g == "quests" and w == "SR01HP.esp"
+                  for g, _c, w in captured_changes), repr(captured_changes))
         joined = dialog.policy_log.widget.toPlainText()
         check("apply: выдуманная категория отклонена с заметкой",
               "пропущено: категория 'weapons'" in joined, joined[:240])
@@ -2668,7 +3287,1129 @@ def autoselect_apply_checks(m, plugin, dialog):
         dialog.wizard_tree = orig_tree
         dialog._llm_autoselect_selected = orig_sel
         dialog._llm_autoselect_conflicts = orig_conf
+        dialog._confirm_autoselect_changes = orig_confirm
         dialog.policy_log.setPlainText(orig_log)
+
+
+def autoselect_confirm_checks(m, plugin, dialog):
+    """Идея 15: ответ модели — рекомендация. Перед применением показываем
+    список изменений и требуем подтверждения; при отмене дерево не
+    трогаем, при пустом применении диалог не показываем."""
+    Qt = m.Qt
+    ur = Qt.ItemDataRole.UserRole if getattr(m, "QT6", False) else Qt.UserRole
+    tree = m.QTreeWidget()
+    cat = m.QTreeWidgetItem(tree)
+    cat.setData(0, ur, "quests")
+    child = m.QTreeWidgetItem(cat)
+    combo = m.QComboBox()
+    combo.addItem("— не трогать —", "")
+    combo.addItem("Skyrim.esm", "Skyrim.esm")
+    combo.addItem("SR01HP.esp", "SR01HP.esp")
+    tree.setItemWidget(child, 3, combo)
+    # Заглушка QComboBox оставляет текущим последний добавленный пункт —
+    # явно возвращаем базовое состояние «— не трогать —»
+    combo.setCurrentIndex(0)
+
+    orig_tree = dialog.wizard_tree
+    orig_sel = getattr(dialog, "_llm_autoselect_selected", None)
+    orig_conf = getattr(dialog, "_llm_autoselect_conflicts", None)
+    orig_log = dialog.policy_log.widget.toPlainText()
+    orig_confirm = dialog._confirm_autoselect_changes
+    try:
+        dialog.wizard_tree = tree
+        dialog._llm_autoselect_selected = ["Skyrim.esm", "SR01HP.esp"]
+        dialog._llm_autoselect_conflicts = {
+            "quests": (2, {"Skyrim.esm": 1, "SR01HP.esp": 1}),
+        }
+        dialog.policy_log.clear()
+        captured: list = []
+        dialog._confirm_autoselect_changes = (
+            lambda changes: (captured.extend(changes), False)[1])
+
+        # A: отмена → комбо не тронуто, отмена в логе
+        dialog._llm_autoselect_apply("quests | SR01HP.esp | owns quests")
+        check("Идея 15: при отмене дерево не изменено",
+              combo.currentData() == "", repr(combo.currentData()))
+        joined = dialog.policy_log.widget.toPlainText()
+        check("Идея 15: список изменений показан до подтверждения",
+              "Предлагаемые изменения" in joined
+              and "quests: — не трогать — → SR01HP.esp" in joined,
+              joined[:300])
+        check("Идея 15: отмена зафиксирована в логе",
+              "отменён пользователем" in joined, joined[-200:])
+        check("Идея 15: подтверждение получает список изменений",
+              any(g == "quests" and w == "SR01HP.esp"
+                  for g, _c, w in captured), repr(captured))
+
+        # B: подтверждение → победитель применён
+        captured.clear()
+        dialog._confirm_autoselect_changes = (
+            lambda changes: (captured.extend(changes), True)[1])
+        combo.setCurrentIndex(0)
+        dialog.policy_log.clear()
+        dialog._llm_autoselect_apply("quests | SR01HP.esp | owns quests")
+        check("Идея 15: при подтверждении победитель применён",
+              combo.currentData() == "SR01HP.esp", repr(combo.currentData()))
+
+        # C: нет валидных победителей → диалог не вызывается вовсе
+        confirm_calls: list = []
+        dialog._confirm_autoselect_changes = (
+            lambda changes: confirm_calls.append(changes) or False)
+        dialog.policy_log.clear()
+        dialog._llm_autoselect_apply("weapons | SR01HP.esp | bogus")
+        check("Идея 15: без изменений подтверждения нет",
+              not confirm_calls, repr(confirm_calls))
+    finally:
+        dialog.wizard_tree = orig_tree
+        dialog._llm_autoselect_selected = orig_sel
+        dialog._llm_autoselect_conflicts = orig_conf
+        dialog._confirm_autoselect_changes = orig_confirm
+        dialog.policy_log.setPlainText(orig_log)
+
+
+def apply_safety_checks(m):
+    """P1-10: безопасное применение — только точный файл, безопасная
+    папка мода, манифест, чужие файлы не удаляются, старые файлы из
+    Data не переносится."""
+    # 1. safe_mod_folder_name: сценарий F10
+    evil = m.safe_mod_folder_name(r"..\..\..\escaped")
+    check("P1-10: safe_mod_folder_name убирает разделители пути",
+          "\\" not in evil and "/" not in evil and not evil.startswith("."),
+          repr(evil))
+    check("P1-10: safe_mod_folder_name — только белый список символов",
+          all(ch.isalnum() or ch in " _.()-" for ch in evil)
+          and len(evil) <= 80, repr(evil))
+    check("P1-10: safe_mod_folder_name сохраняет нормальное имя",
+          m.safe_mod_folder_name("My Patch (v2)") == "My Patch (v2)", "")
+    check("P1-10: safe_mod_folder_name fallback для пустого",
+          m.safe_mod_folder_name("   ...  ") == "LLM_Patch", "")
+
+    # F10: папка мода обязана остаться внутри mods
+    base = Path(_tmp("p110_"))
+    mods = base / "mods"
+    mods.mkdir(parents=True)
+    mod_dir = (mods / ("LLM Patches (" + evil + ")")).resolve()
+    check("P1-10: папка мода внутри mods (F10)",
+          mod_dir.is_relative_to(mods.resolve()), str(mod_dir))
+
+    # 2. file_sha256
+    f = Path(_tmp("p110_")) / "x.bin"
+    f.write_bytes(b"abc")
+    check("P1-10: file_sha256 — известный хэш",
+          m.file_sha256(f) == ("ba7816bf8f01cfea414140de5dae2223"
+                               "b00361a396177a9cb410ff61f20015ad"), "")
+    check("P1-10: file_sha256 — нечитаемый файл даёт ''",
+          m.file_sha256(f / "nope") == "", "")
+
+    # 3. PatchManifest: record/is_ours/персистентность/удаление
+    mpath = Path(_tmp("p110_")) / "manifest.json"
+    mf = m.PatchManifest(mpath)
+    target = Path(_tmp("p110_")) / "Patch.esp"
+    target.write_bytes(b"z" * 2048)
+    check("P1-10: неизвестный файл — не наш", not mf.is_ours(target), "")
+    mf.record(target)
+    check("P1-10: записанный файл — наш", mf.is_ours(target), "")
+    check("P1-10: ключ регистрационно-независим",
+          mf.is_ours(str(target).upper()), "")
+    mf2 = m.PatchManifest(mpath)  # перечитывание с диска
+    check("P1-10: манифест переживает перезапуск", mf2.is_ours(target), "")
+    check("P1-10: запись содержит sha256",
+          mf2.entries[mf._key(target)].get("sha256") == m.file_sha256(target),
+          "")
+    mf2.remove(target)
+    check("P1-10: remove убирает запись", not mf2.is_ours(target), "")
+    check("P1-10: remove сохраняется на диск",
+          not m.PatchManifest(mpath).is_ours(target), "")
+
+    # 4. harvest: старый файл в Data не переносится, свежий — переносится
+    root = Path(_tmp("p110_"))
+    ow = root / "overwrite"
+    data = root / "data"
+    ow.mkdir()
+    data.mkdir()
+    stale = data / "Patch.esp"
+    stale.write_bytes(b"old" * 500)
+    old_time = time.time() - 3600
+    os.utime(stale, (old_time, old_time))
+    mf3 = m.PatchManifest(root / "manifest.json")
+
+    class _FakeSelf:
+        policy_log = []
+        def _game_data_dir(self):
+            return data
+        def _patch_manifest(self):
+            return mf3
+
+    fake = _FakeSelf()
+    res = m.MainDialog._harvest_patch_file(fake, "Patch.esp", ow,
+                                           since=time.time())
+    check("P1-10: harvest не трогает старый файл (since)",
+          res is None and stale.is_file(), str(res))
+    fresh = data / "Fresh.esp"
+    fresh.write_bytes(b"new" * 500)
+    res2 = m.MainDialog._harvest_patch_file(fake, "Fresh.esp", ow,
+                                            since=time.time())
+    check("P1-10: harvest переносит свежий файл и пишет манифест",
+          res2 is not None and res2.is_file() and not fresh.exists()
+          and mf3.is_ours(res2), str(res2))
+
+    # 5. Статические линты кода применения
+    src = Path(PLUGIN_PATH).read_text(encoding="utf-8")
+    check("P1-10: в apply нет fallback по маске",
+          "patch_name.lower() in f.name.lower()" not in src, "")
+    check("P1-10: нет сырой интерполяции mod_name",
+          'mod_name = f"LLM Patches ({patch_name})"' not in src, "")
+    check("P1-10: apply использует safe_mod_folder_name + is_relative_to",
+          "safe_mod_folder_name(patch_name)" in src
+          and "mod_dir.is_relative_to(mods_root)" in src, "")
+    check("P1-10: удаление из Overwrite гейтится манифестом",
+          "is_ours(esp_src)" in src, "")
+
+
+def payload_provider_checks(m):
+    """P1-12: payload соответствует схеме провайдера — Ollama принимает
+    температуру/лимит только в options (temperature/num_predict), без
+    tool_choice; OpenAI-совместимый путь использует верхнеуровневые поля."""
+    msgs = [{"role": "user", "content": "hi"}]
+    tools = [{"type": "function", "function": {"name": "f"}}]
+
+    c = m.LLMClient("ollama", "http://127.0.0.1:11434", "qwen3", max_tokens=800)
+    p = c._build_payload(msgs, tools)
+    check("P1-12: Ollama — температура внутри options",
+          p.get("options", {}).get("temperature") == 0.2,
+          str(p.get("options")))
+    check("P1-12: Ollama — лимит через num_predict",
+          p.get("options", {}).get("num_predict") == 800,
+          str(p.get("options")))
+    check("P1-12: Ollama — нет верхнеуровневых max_tokens/temperature/tool_choice",
+          "max_tokens" not in p and "temperature" not in p
+          and "tool_choice" not in p, str(sorted(p.keys())))
+    check("P1-12: Ollama — think=False и tools на месте",
+          p.get("think") is False and p.get("tools") == tools, "")
+
+    c2 = m.LLMClient("openai", "http://127.0.0.1:9", "gpt", max_tokens=900)
+    p2 = c2._build_payload(msgs, tools)
+    check("P1-12: OpenAI — верхнеуровневые max_tokens/temperature",
+          p2.get("max_tokens") == 900 and p2.get("temperature") == 0.2, "")
+    check("P1-12: OpenAI — tool_choice=auto при наличии tools",
+          p2.get("tool_choice") == "auto" and p2.get("tools") == tools, "")
+
+    c3 = m.LLMClient("lmstudio", "http://127.0.0.1:1234", "local", max_tokens=0)
+    p3 = c3._build_payload(msgs)
+    check("P1-12: LM Studio — reasoning отключён, без tools нет tool_choice",
+          p3.get("reasoning_effort") == "none"
+          and "chat_template_kwargs" in p3 and "tool_choice" not in p3, "")
+    check("P1-12: max_tokens=100 → пол 512",
+          m.LLMClient("ollama", "x", "y",
+                      max_tokens=100)._build_payload(msgs)["options"]["num_predict"] == 512,
+          "")
+
+
+def main_thread_dispatch_checks(m, plugin):
+    """P1-8: mobase-вызовы идут через main-thread диспетчер; рабочие потоки
+    получают снимки плоских данных; MCPClient не держит глобальный лок во
+    время ожидания/исполнения инструмента."""
+    # 1. GUI-поток — прямое исполнение без маршалинга
+    d = m.MainThreadDispatcher()
+    check("P1-8: main-thread вызов исполняется напрямую",
+          d.call(lambda: 42) == 42 and d.cross_thread_calls == 0)
+
+    # 2. Рабочий поток — вызов замарshaledен, результат возвращается
+    class _Recv:
+        def __init__(self):
+            self.dispatch_job = m.pyqtSignal(object)
+            self.ran_in = []
+        def _run_dispatch_job(self, job):
+            self.ran_in.append(threading.current_thread().name)
+            job.run()
+
+    recv = _Recv()
+    d2 = m.MainThreadDispatcher(recv, timeout=5.0)
+    out, err = [], []
+
+    def work():
+        try:
+            out.append(d2.call(lambda: "snapshot"))
+        except BaseException as exc:
+            err.append(exc)
+
+    t = threading.Thread(target=work, name="p18-worker")
+    t.start()
+    t.join(8)
+    check("P1-8: межпоточный вызов возвращает результат",
+          not err and out == ["snapshot"] and d2.cross_thread_calls == 1,
+          str(err))
+    check("P1-8: job исполнен через receiver", bool(recv.ran_in),
+          str(recv.ran_in))
+
+    # 3. Receiver не исполняет job — таймаут, а не вечное зависание
+    class _DropSig:
+        def connect(self, slot):
+            pass
+        def emit(self, job):
+            pass
+
+    class _DeadRecv:
+        dispatch_job = _DropSig()
+        def _run_dispatch_job(self, job):
+            pass
+
+    d3 = m.MainThreadDispatcher(_DeadRecv(), timeout=0.1)
+    dead_err = []
+
+    def dead_work():
+        try:
+            d3.call(lambda: 1)
+        except BaseException as exc:
+            dead_err.append(exc)
+
+    t_dead = threading.Thread(target=dead_work, name="p18-dead")
+    t_dead.start()
+    t_dead.join(8)
+    check("P1-8: таймаут на мёртвом receiver",
+          len(dead_err) == 1 and isinstance(dead_err[0], TimeoutError)
+          and d3.timeouts == 1,
+          str(dead_err))
+
+    # 4. GuardedOrganizer: данные возвращаются, мутаторы работают
+    org = Org()
+    org.store["language"] = "ru"
+    guard = m.GuardedOrganizer(m.MainThreadDispatcher(), org)
+    mods = guard.modList().allModsByProfilePriority()
+    check("P1-8: GuardedOrganizer отдаёт список модов",
+          mods == ["Alpha", "Beta"], str(mods))
+    check("P1-8: str() проксированного объекта работает",
+          str(guard.getMod("Alpha").name()) == "Alpha",
+          str(guard.getMod("Alpha").name()))
+    before = len(Org.SET_ACTIVE_CALLS)
+    guard.modList().setActive("Alpha", True)
+    check("P1-8: mutator-вызов проходит через прокси",
+          len(Org.SET_ACTIVE_CALLS) == before + 1
+          and Org.SET_ACTIVE_CALLS[-1] == ("Alpha", True),
+          str(Org.SET_ACTIVE_CALLS[-1:]))
+    check("P1-8: неcallable-атрибуты прозрачны (.store)",
+          guard.store is org.store)
+
+    # 5. Межпоточный GuardedOrganizer: снимок + учёт диспетчера
+    recv2 = _Recv()
+    d4 = m.MainThreadDispatcher(recv2, timeout=5.0)
+    guard2 = m.GuardedOrganizer(d4, org)
+    out2 = []
+
+    def work2():
+        out2.append((guard2.pluginList().pluginNames(),
+                     str(guard2.getMod("Beta").name())))
+
+    t2 = threading.Thread(target=work2, name="p18-worker2")
+    t2.start()
+    t2.join(8)
+    ok2 = (bool(out2) and out2[0][0] == ["a.esp", "b.esp"]
+           and out2[0][1] == "Beta" and d4.cross_thread_calls >= 3)
+    check("P1-8: межпоточный снимок через GuardedOrganizer", ok2,
+          str(out2) + " calls=%d" % d4.cross_thread_calls)
+
+    # 6. Wiring плагина: organizer — GuardedOrganizer, диалог — receiver
+    check("P1-8: plugin.organizer — GuardedOrganizer",
+          isinstance(plugin.organizer, m.GuardedOrganizer),
+          repr(plugin.organizer))
+    check("P1-8: диалог привязан как receiver диспетчера",
+          plugin.dispatcher._receiver is plugin.dialog,
+          repr(plugin.dispatcher._receiver))
+
+    # 7. MCPClient не держит глобальный лок во время embedded-инструмента
+    client = m.MCPClient()
+    client.servers[m.EMBEDDED_SERVER_NAME] = m.MCPServer(
+        m.EMBEDDED_SERVER_NAME, "__embedded__")
+
+    class _SlowServer:
+        def handle(self, msg):
+            time.sleep(0.3)
+            return {"jsonrpc": "2.0", "id": msg["id"], "result": "ok"}
+
+    client.embedded_server = _SlowServer()
+    done = []
+
+    def call_slow():
+        try:
+            done.append(client.tools_call(m.EMBEDDED_SERVER_NAME, "any", {}))
+        except BaseException as exc:
+            done.append(exc)
+
+    t3 = threading.Thread(target=call_slow, name="p18-slow")
+    t3.start()
+    time.sleep(0.1)  # инструмент исполняется; лок должен быть свободен
+    t_lock = time.time()
+    client._next_request_id()
+    lock_wait = time.time() - t_lock
+    t3.join(5)
+    check("P1-8: MCPClient не держит лок во время embedded-инструмента",
+          lock_wait < 0.15 and bool(done)
+          and (done[0] == "ok"
+               or (isinstance(done[0], dict)
+                   and done[0].get("result") == "ok")),
+          "lock_wait=%.2f done=%s" % (lock_wait, done))
+
+
+def gql_transport_checks(m):
+    """Идея 12: _post_gql идёт через общий _http_request (SSRF-фильтр,
+    лимит тела, модель HttpError); 429/503 — одна попытка повтора с
+    Retry-After; остальные коды — без повтора; битый JSON — понятная ошибка."""
+    calls = []
+    sleeps = []
+    real_req, real_sleep = m._http_request, m._sleep_cancel
+
+    def make_api():
+        return m.NexusAPI("test-key", "test-app")
+
+    ok_body = json.dumps(
+        {"data": {"mods": {"nodes": [{"modId": 1, "name": "Mod A"}]}}}
+    ).encode("utf-8")
+
+    try:
+        # 1) успех идёт через _http_request: POST на GraphQL-эндпоинт
+        calls.clear()
+
+        def fake_ok(url, method="GET", data=None, headers=None, timeout=30, **kw):
+            calls.append((url, method))
+            return 200, ok_body, {}
+
+        m._http_request = fake_ok
+        nodes, err = make_api()._post_gql("query {}", {})
+        check(
+            "идея12: успех через _http_request (POST, /v2/graphql)",
+            not err and len(nodes) == 1 and calls
+            and calls[0][1] == "POST"
+            and calls[0][0].endswith("/v2/graphql"),
+            f"err={err!r} nodes={len(nodes)} calls={calls}",
+        )
+
+        # 2) 429 → один повтор с учётом Retry-After, затем успех
+        calls.clear()
+        sleeps.clear()
+        state = {"n": 0}
+
+        def fake_429(url, method="GET", data=None, headers=None, timeout=30, **kw):
+            calls.append(url)
+            state["n"] += 1
+            if state["n"] == 1:
+                raise m.HttpError(429, "rate limited", retry_after=5.0)
+            return 200, ok_body, {}
+
+        m._http_request = fake_429
+        m._sleep_cancel = lambda sec, cancel: sleeps.append(sec)
+        nodes, err = make_api()._post_gql("query {}", {})
+        check(
+            "идея12: 429 → повтор с Retry-After",
+            not err and len(nodes) == 1 and len(calls) == 2
+            and sleeps and sleeps[0] >= 5.0,
+            f"err={err!r} calls={len(calls)} sleeps={sleeps}",
+        )
+
+        # 3) 429 дважды → ошибка без третьей попытки, код в _last_error
+        calls.clear()
+        sleeps.clear()
+
+        def fake_429x(url, method="GET", data=None, headers=None, timeout=30, **kw):
+            calls.append(url)
+            raise m.HttpError(429, "rate limited", retry_after=1.0)
+
+        m._http_request = fake_429x
+        api = make_api()
+        nodes, err = api._post_gql("query {}", {})
+        check(
+            "идея12: 429 дважды → ошибка, ровно две попытки",
+            not nodes and err.startswith("HTTP 429") and len(calls) == 2
+            and api._last_error.startswith("HTTP 429"),
+            f"err={err!r} calls={len(calls)} last={api._last_error!r}",
+        )
+
+        # 4) 500 → без повтора
+        calls.clear()
+
+        def fake_500(url, method="GET", data=None, headers=None, timeout=30, **kw):
+            calls.append(url)
+            raise m.HttpError(500, "boom")
+
+        m._http_request = fake_500
+        api = make_api()
+        nodes, err = api._post_gql("query {}", {})
+        check(
+            "идея12: 500 без повтора",
+            not nodes and err.startswith("HTTP 500") and len(calls) == 1,
+            f"err={err!r} calls={len(calls)}",
+        )
+
+        # 5) 200 с не-JSON телом → понятная ошибка, без Traceback-текста
+        calls.clear()
+
+        def fake_bad(url, method="GET", data=None, headers=None, timeout=30, **kw):
+            calls.append(url)
+            return 200, b"<html>not json</html>", {}
+
+        m._http_request = fake_bad
+        api = make_api()
+        nodes, err = api._post_gql("query {}", {})
+        check(
+            "идея12: не-JSON тело → ошибка bad JSON",
+            not nodes and err.startswith("bad JSON"),
+            f"err={err!r}",
+        )
+    finally:
+        m._http_request = real_req
+        m._sleep_cancel = real_sleep
+
+
+def miss_cache_checks(m, plugin, dialog):
+    """Идея 11b: негативный кэш промахов обогащения — плагин, для
+    которого Nexus уже вернул пустой ответ, не расходует запросы
+    повторно в течение TTL; успех очищает ключ; истечение TTL
+    разрешает новый запрос."""
+    logs: list = []
+    search_calls: list = []
+    domain = dialog._nexus_domain()
+    miss_key = f"{domain}|unknown mod"
+
+    class FakeBridge:
+        def __init__(self):
+            self.cache = {}
+            self.lock = threading.RLock()
+
+        def find_by_title(self, title):
+            return None
+
+        def _save_cache(self):
+            pass
+
+    class FakeNexus:
+        def __init__(self, key, app):
+            self._probe_report = []
+            self._last_error = ""
+
+        def probe(self, dom):
+            self._probe_report = []
+
+        def mod_info(self, dom, mod_id):
+            return {}
+
+    orig = {
+        "bridge": getattr(plugin, "bridge", None),
+        "policy_log": dialog.policy_log,
+        "miss": dialog.__dict__.get("_miss_cache", "ABSENT"),
+        "nexus": m.NexusAPI,
+        "_nexus_gql_search": dialog.__dict__.get("_nexus_gql_search"),
+        "_pick_nexus_candidate": dialog.__dict__.get("_pick_nexus_candidate"),
+        "_nexus_mod_id_from_search": dialog.__dict__.get(
+            "_nexus_mod_id_from_search"),
+        "key": dialog.__dict__.get("_nexus_key_snapshot", "ABSENT"),
+        "app": dialog.__dict__.get("_nexus_app_snapshot", "ABSENT"),
+    }
+    try:
+        plugin.bridge = FakeBridge()
+        dialog.policy_log = types.SimpleNamespace(append=logs.append)
+        dialog.__dict__.pop("_miss_cache", None)
+        dialog._nexus_key_snapshot = "test-key"
+        dialog._nexus_app_snapshot = "test-app"
+        m.NexusAPI = FakeNexus
+        dialog._nexus_mod_id_from_search = lambda base: ""
+
+        def count_gql(api, dom, base, plug):
+            search_calls.append(base)
+            return []
+
+        dialog._nexus_gql_search = count_gql
+
+        # 1) первый прогон: пусто → промах записан
+        res = dialog._fetch_nexus_descriptions(["UnknownMod.esp"])
+        check("идея11b: пустой ответ → промах записан в кэш",
+              not res and miss_key in dialog._miss_cache
+              and dialog._miss_cache[miss_key] > time.time(),
+              f"res={res} miss={dialog._miss_cache}")
+
+        # 2) второй прогон: API не дёргается, в логе «пропущено»
+        logs.clear()
+        before = len(search_calls)
+        res = dialog._fetch_nexus_descriptions(["UnknownMod.esp"])
+        check("идея11b: повторный прогон пропускает API",
+              not res and len(search_calls) == before
+              and dialog.t("log_miss_cached") in logs,
+              f"calls={len(search_calls) - before} logs={logs[-3:]}")
+
+        # 3) TTL истёк → запрос снова разрешён
+        dialog._miss_cache[miss_key] = time.time() - 1
+        res = dialog._fetch_nexus_descriptions(["UnknownMod.esp"])
+        check("идея11b: истечение TTL разрешает новый запрос",
+              len(search_calls) == before + 1
+              and miss_key in dialog._miss_cache,
+              f"calls={len(search_calls)} miss={dialog._miss_cache}")
+
+        # 4) успех очищает ключ промаха
+        dialog._miss_cache[miss_key] = time.time() - 1
+        dialog._nexus_gql_search = lambda api, dom, base, plug: [
+            {"mod_id": "123", "name": "Unknown Mod"}]
+        dialog._pick_nexus_candidate = lambda hits, base: hits[0] if hits else None
+        real_info = FakeNexus.mod_info
+
+        def info_with_summary(self, dom, mod_id):
+            if str(mod_id) == "123":
+                return {"name": "Unknown Mod", "summary": "Does things."}
+            return real_info(self, dom, mod_id)
+
+        FakeNexus.mod_info = info_with_summary
+        res = dialog._fetch_nexus_descriptions(["UnknownMod.esp"])
+        check("идея11b: успех очищает ключ промаха",
+              "UnknownMod.esp" in res and miss_key not in dialog._miss_cache,
+              f"res={res} miss={dialog._miss_cache}")
+    finally:
+        if orig["bridge"] is not None:
+            plugin.bridge = orig["bridge"]
+        else:
+            plugin.__dict__.pop("bridge", None)
+        dialog.policy_log = orig["policy_log"]
+        if orig["miss"] == "ABSENT":
+            dialog.__dict__.pop("_miss_cache", None)
+        else:
+            dialog._miss_cache = orig["miss"]
+        m.NexusAPI = orig["nexus"]
+        for attr in ("_nexus_gql_search", "_pick_nexus_candidate",
+                     "_nexus_mod_id_from_search"):
+            if orig.get(attr) is None:
+                dialog.__dict__.pop(attr, None)
+            else:
+                setattr(dialog, attr, orig[attr])
+        if orig["key"] != "ABSENT":
+            dialog._nexus_key_snapshot = orig["key"]
+        else:
+            dialog.__dict__.pop("_nexus_key_snapshot", None)
+        if orig["app"] != "ABSENT":
+            dialog._nexus_app_snapshot = orig["app"]
+        else:
+            dialog.__dict__.pop("_nexus_app_snapshot", None)
+
+
+def setup_wizard_checks(m, plugin, dialog) -> None:
+    """Идея 16: мастер первичной настройки."""
+    import http.server
+
+    # --- статическая поверхность ---
+    check("wizard: fetch_model_list есть", hasattr(m, "fetch_model_list"))
+    check("wizard: test_tool_calling есть", hasattr(m, "test_tool_calling"))
+    check("wizard: wizard_apply_values есть", hasattr(m, "wizard_apply_values"))
+    check("wizard: SetupWizard есть", hasattr(m, "SetupWizard"))
+    check("wizard: setup_done в DEFAULTS", "setup_done" in m.DEFAULTS)
+    check("wizard: open_setup_wizard у диалога",
+          hasattr(dialog, "open_setup_wizard"))
+
+    # --- переводы: все wizard_*-ключи есть в обоих языках ---
+    ru_keys = {k for k in m.TEXT["ru"] if k.startswith("wizard_")}
+    en_keys = {k for k in m.TEXT["en"] if k.startswith("wizard_")}
+    check("wizard: RU/EN ключи одинаковы", ru_keys == en_keys,
+          f"ru-en={ru_keys - en_keys}, en-ru={en_keys - ru_keys}")
+    check("wizard: ключей не меньше 15", len(ru_keys) >= 15,
+          f"найдено {len(ru_keys)}")
+
+    # --- fetch_model_list против фиктивного HTTP-сервера ---
+    state = {"mode": "normal"}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            mode = state["mode"]
+            if self.path == "/api/tags":
+                self._send(200, {"models": [{"name": "llama3"},
+                                            {"name": "mistral"}]})
+            elif self.path == "/v1/models":
+                if mode == "v1_404" or mode == "all_404":
+                    self._send(404, {"error": "not found"})
+                else:
+                    self._send(200, {"data": [{"id": "gpt-4o"},
+                                              {"id": "gpt-4o-mini"}]})
+            elif self.path == "/models":
+                if mode == "all_404":
+                    self._send(404, {"error": "not found"})
+                else:
+                    self._send(200, {"data": [{"id": "legacy-model"}]})
+            else:
+                self._send(404, {"error": "no route"})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    # троттл 1.2с/запрос замедлил бы тест до ~10с — на время проверки отключаем
+    orig_throttle = m.throttle
+    m.throttle = lambda *a, **k: None
+    try:
+        models = m.fetch_model_list("ollama", base)
+        check("wizard: ollama /api/tags", models == ["llama3", "mistral"],
+              str(models))
+
+        models = m.fetch_model_list("openai", base, "k1")
+        check("wizard: openai /v1/models",
+              models == ["gpt-4o", "gpt-4o-mini"], str(models))
+
+        state["mode"] = "v1_404"
+        models = m.fetch_model_list("lmstudio", base + "/")
+        check("wizard: fallback /models при 404",
+              models == ["legacy-model"], str(models))
+
+        state["mode"] = "all_404"
+        try:
+            m.fetch_model_list("openai", base)
+            check("wizard: 404 везде бросает HttpError", False,
+                  "исключения не было")
+        except m.HttpError as exc:
+            check("wizard: 404 везде бросает HttpError", exc.code == 404,
+                  f"code={exc.code}")
+        except Exception as exc:
+            check("wizard: 404 везде бросает HttpError", False, m.safe_error(exc))
+
+        try:
+            m.fetch_model_list("ollama", "")
+            check("wizard: пустой URL -> ValueError", False, "не бросило")
+        except ValueError:
+            check("wizard: пустой URL -> ValueError", True)
+        except Exception as exc:
+            check("wizard: пустой URL -> ValueError", False, m.safe_error(exc))
+
+        try:
+            m.fetch_model_list("ollama", "ftp://example.com")
+            check("wizard: не-http схема -> ValueError", False, "не бросило")
+        except ValueError:
+            check("wizard: не-http схема -> ValueError", True)
+        except Exception as exc:
+            check("wizard: не-http схема -> ValueError", False, m.safe_error(exc))
+    finally:
+        m.throttle = orig_throttle
+        state["mode"] = "normal"
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+    # --- test_tool_calling со стабовым клиентом ---
+    class _StubLLM:
+        def __init__(self, result=None, exc=None):
+            self._result = result
+            self._exc = exc
+
+        def chat(self, *a, **k):
+            if self._exc is not None:
+                raise self._exc
+            return self._result
+
+    res = m.test_tool_calling(_StubLLM(result={
+        "content": "",
+        "tool_calls": [{"id": "1", "function": {"name": "ping",
+                                                "arguments": "{}"}}],
+    }))
+    check("wizard: tool_calls -> ok",
+          res.get("ok") is True and "1" in str(res.get("detail", "")),
+          str(res))
+
+    res = m.test_tool_calling(_StubLLM(result={"content": "Sure!"}))
+    check("wizard: без tool_calls -> fail",
+          res.get("ok") is False and "no tool_calls" in str(res.get("detail", "")),
+          str(res))
+
+    res = m.test_tool_calling(_StubLLM(exc=RuntimeError("boom")))
+    check("wizard: исключение -> fail с detail",
+          res.get("ok") is False and "boom" in str(res.get("detail", "")),
+          str(res))
+
+    # --- wizard_apply_values (чистая логика «Завершить») ---
+    base_settings = {
+        "llm_provider": "ollama",
+        "llm_url": "http://old:11434",
+        "llm_model": "old-model",
+        "llm_api_key": "",
+        "safe_mode": False,
+        "allow_write_tools": False,
+        "setup_done": False,
+        "language": "ru",
+    }
+    vals = m.wizard_apply_values(base_settings, "lmstudio", "http://new:1234/",
+                                 "m2", "k", True, True)
+    check("wizard: apply заполняет provider/url/model",
+          vals["llm_provider"] == "lmstudio"
+          and vals["llm_url"] == "http://new:1234"
+          and vals["llm_model"] == "m2"
+          and vals["llm_api_key"] == "k",
+          str(vals))
+    check("wizard: apply выставляет флаги и setup_done",
+          vals["safe_mode"] is True and vals["allow_write_tools"] is True
+          and vals["setup_done"] is True,
+          str(vals))
+    check("wizard: apply не мутирует исходник",
+          base_settings["setup_done"] is False
+          and base_settings["llm_url"] == "http://old:11434",
+          str(base_settings))
+
+    vals = m.wizard_apply_values(base_settings, "", "", "", "", False, False)
+    check("wizard: apply пустые поля не затирают",
+          vals["llm_provider"] == "ollama"
+          and vals["llm_url"] == "http://old:11434"
+          and vals["llm_model"] == "old-model"
+          and vals["setup_done"] is True,
+          str(vals))
+
+    vals = m.wizard_apply_values(None, "ollama", "http://x", "mm", "",
+                                 False, False)
+    check("wizard: apply от None стартует от DEFAULTS",
+          vals["setup_done"] is True and "language" in vals,
+          str(list(vals)[:6]))
+
+    # --- построение мастера и навигация ---
+    try:
+        wizard = m.SetupWizard(dialog)
+        check("wizard: конструируется", len(wizard.pages) == 4,
+              f"страниц: {len(wizard.pages)}")
+        wizard._show_page(2)
+        check("wizard: навигация страниц", wizard._page == 2)
+        wizard._show_page(99)
+        check("wizard: клип Last page", wizard._page == 3)
+        wizard._show_page(-5)
+        check("wizard: клип First page", wizard._page == 0)
+
+        # модель из списка подставляется в model_edit
+        wizard.model_combo.addItem("picked-model")
+        wizard._on_model_picked("picked-model")
+        check("wizard: выбор модели подставляет в поле",
+              wizard.model_edit.text() == "picked-model",
+              wizard.model_edit.text())
+
+        # завершение: пишет настройки и закрывает мастер
+        wizard.provider.setCurrentIndex(wizard.provider.findText("lmstudio"))
+        wizard.url_edit.setText("http://wizard:1234")
+        wizard.model_edit.setText("w-model")
+        wizard.safe_check.setChecked(True)
+        wizard.write_check.setChecked(False)
+        dialog.settings["setup_done"] = False
+        wizard._finish()
+        check("wizard: finish пишет setup_done",
+              dialog.settings.get("setup_done") is True,
+              str(dialog.settings.get("setup_done")))
+        check("wizard: finish пишет url/model",
+              dialog.settings.get("llm_url") == "http://wizard:1234"
+              and dialog.settings.get("llm_model") == "w-model",
+              f"{dialog.settings.get('llm_url')} / {dialog.settings.get('llm_model')}")
+        check("wizard: finish закрывает мастер",
+              getattr(wizard, "_accepted", False) is True)
+    except Exception as exc:
+        check("wizard: GUI-путь не падает", False, m.safe_error(exc))
+
+
+def llm_contract_checks(m):
+    """Идея 18: контрактные тесты LLMClient против фиктивного
+    HTTP-сервера Ollama/OpenAI. Проверяем реальный wire-протокол:
+    путь запроса, форму тела (options/num_predict у Ollama,
+    temperature/max_tokens/tool_choice у OpenAI), заголовки
+    (Bearer только с ключом), разбор ответов (content, tool_calls
+    со строковыми аргументами, reasoning-фолбэк), модель ошибок
+    (401/404/429 — HttpError, POST не ретраится) и отмену до запроса."""
+    import http.server
+
+    state = {"responses": {}, "requests": []}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                body = {"_raw": raw.decode("utf-8", "replace")}
+            state["requests"].append((self.path, dict(self.headers), body))
+            code, obj = state["responses"].get(
+                self.path, (404, {"error": "no route"})
+            )
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    # троттл 1.2с/запрос замедлил бы контрактный прогон — отключаем
+    orig_throttle = m.throttle
+    m.throttle = lambda *a, **k: None
+    try:
+        # ------------------------- Ollama -------------------------
+        state["responses"]["/api/chat"] = (
+            200, {"message": {"content": "привет", "tool_calls": []}}
+        )
+        client = m.LLMClient("ollama", base, "llama3")
+        res = client.chat("sys prompt", "user prompt")
+        check(
+            "llm contract: ollama -> /api/chat, content разобран",
+            res.get("content") == "привет" and res.get("tool_calls") == [],
+            repr(res),
+        )
+        path, headers, body = state["requests"][-1]
+        check(
+            "llm contract: ollama тело — model/stream/think/options",
+            path == "/api/chat"
+            and body.get("model") == "llama3"
+            and body.get("stream") is False
+            and body.get("think") is False
+            and isinstance(body.get("options"), dict)
+            and body["options"].get("temperature") == 0.2
+            and body["options"].get("num_predict", 0) >= 512,
+            f"path={path} body={body}",
+        )
+        msgs = body.get("messages") or []
+        check(
+            "llm contract: ollama сообщения system+user",
+            len(msgs) == 2
+            and msgs[0].get("role") == "system"
+            and msgs[0].get("content") == "sys prompt"
+            and msgs[1].get("role") == "user"
+            and msgs[1].get("content") == "user prompt",
+            repr(msgs),
+        )
+        check(
+            "llm contract: ollama без ключа — нет Authorization, без tools",
+            "Authorization" not in headers and "tools" not in body,
+            f"headers={list(headers)} body_keys={list(body)}",
+        )
+
+        # tool-calling: Ollama-форма (arguments — объект)
+        state["responses"]["/api/chat"] = (
+            200,
+            {"message": {"content": "", "tool_calls": [
+                {"function": {"name": "ping", "arguments": {"x": 1}}}
+            ]}},
+        )
+        res = client.chat("s", "u", tools=[m.TOOLCALL_TEST_TOOL])
+        tc = res.get("tool_calls") or []
+        body = state["requests"][-1][2]
+        check(
+            "llm contract: ollama tool_calls нормализованы, tools отправлены",
+            len(tc) == 1
+            and tc[0].get("name") == "ping"
+            and tc[0].get("arguments") == {"x": 1}
+            and tc[0].get("id")
+            and body.get("tools") == [m.TOOLCALL_TEST_TOOL],
+            f"tc={tc} tools={body.get('tools')}",
+        )
+
+        # reasoning-фолбэк: пустой content + reasoning -> предупреждение
+        state["responses"]["/api/chat"] = (
+            200,
+            {"message": {"content": "", "reasoning": "hmm", "tool_calls": []}},
+        )
+        res = client.chat("s", "u")
+        check(
+            "llm contract: ollama пустой content + reasoning -> предупреждение",
+            res.get("content") == m.t("llm_thinking_warning", "ru")
+            and res.get("tool_calls") == [],
+            repr(res),
+        )
+
+        # 404 -> HttpError с кодом
+        state["responses"]["/api/chat"] = (
+            404, {"error": "model 'x' not found"}
+        )
+        n_before = len(state["requests"])
+        try:
+            client.chat("s", "u")
+            check("llm contract: ollama 404 -> HttpError", False, "no exception")
+        except m.HttpError as exc:
+            check(
+                "llm contract: ollama 404 -> HttpError",
+                getattr(exc, "code", None) == 404
+                and len(state["requests"]) - n_before == 1,
+                f"code={getattr(exc, 'code', None)}",
+            )
+
+        # ------------------------- OpenAI -------------------------
+        state["responses"]["/v1/chat/completions"] = (
+            200,
+            {"choices": [{"message": {"content": "OK"},
+                          "finish_reason": "stop"}]},
+        )
+        client = m.LLMClient("openai", base, "gpt-4o", api_key="secret123")
+        res = client.chat("s", "u")
+        path, headers, body = state["requests"][-1]
+        check(
+            "llm contract: openai -> /v1/chat/completions, Bearer-заголовок",
+            path == "/v1/chat/completions"
+            and res.get("content") == "OK"
+            and headers.get("Authorization") == "Bearer secret123",
+            f"path={path} res={res} auth={headers.get('Authorization')}",
+        )
+        check(
+            "llm contract: openai тело — temperature/max_tokens/stream, без options/think",
+            body.get("temperature") == 0.2
+            and body.get("max_tokens", 0) >= 512
+            and body.get("stream") is False
+            and "options" not in body
+            and "think" not in body,
+            repr(body),
+        )
+
+        # tool_calls со строковыми аргументами (OpenAI-форма) + tool_choice
+        state["responses"]["/v1/chat/completions"] = (
+            200,
+            {"choices": [{"message": {
+                "content": None,
+                "reasoning_content": "think",
+                "tool_calls": [{"id": "c1", "function": {
+                    "name": "ping", "arguments": '{"x": 1}'}}]},
+                "finish_reason": "tool_calls"}]},
+        )
+        res = client.chat("s", "u", tools=[m.TOOLCALL_TEST_TOOL])
+        tc = res.get("tool_calls") or []
+        body = state["requests"][-1][2]
+        check(
+            "llm contract: openai строковые аргументы распарсены, tool_choice=auto",
+            len(tc) == 1
+            and tc[0].get("id") == "c1"
+            and tc[0].get("name") == "ping"
+            and tc[0].get("arguments") == {"x": 1}
+            and body.get("tool_choice") == "auto"
+            and body.get("tools") == [m.TOOLCALL_TEST_TOOL],
+            f"tc={tc} tool_choice={body.get('tool_choice')}",
+        )
+        check(
+            "llm contract: openai content=None + reasoning -> предупреждение",
+            res.get("content") == m.t("llm_thinking_warning", "ru"),
+            repr(res),
+        )
+
+        # base уже заканчивается на /v1 — сегмент не дублируется
+        # (фактический путь запроса остаётся /v1/chat/completions,
+        #  не /v1/v1/chat/completions)
+        state["responses"]["/v1/chat/completions"] = (
+            200, {"choices": [{"message": {"content": "OK"}}]}
+        )
+        client = m.LLMClient("openai", base + "/v1", "m")
+        res = client.chat("s", "u")
+        check(
+            "llm contract: openai base /v1 — без дубля сегмента",
+            state["requests"][-1][0] == "/v1/chat/completions"
+            and res.get("content") == "OK",
+            f"path={state['requests'][-1][0]} res={res}",
+        )
+
+        # пустые choices -> пустой результат
+        state["responses"]["/v1/chat/completions"] = (200, {"choices": []})
+        res = client.chat("s", "u")
+        check(
+            "llm contract: openai пустые choices -> пустой результат",
+            res == {"content": "", "tool_calls": []},
+            repr(res),
+        )
+
+        # lmstudio: поля отключения thinking
+        state["responses"]["/v1/chat/completions"] = (
+            200, {"choices": [{"message": {"content": "ok"}}]}
+        )
+        client = m.LLMClient("lmstudio", base, "qwen3")
+        client.chat("s", "u", tools=[m.TOOLCALL_TEST_TOOL])
+        body = state["requests"][-1][2]
+        check(
+            "llm contract: lmstudio reasoning_effort=none + enable_thinking=False",
+            body.get("reasoning_effort") == "none"
+            and body.get("chat_template_kwargs") == {"enable_thinking": False},
+            repr(body),
+        )
+
+        # history дописывается после system/user
+        client = m.LLMClient("openai", base, "m")
+        client.chat(
+            "s", "u",
+            history=[{"role": "assistant", "content": "hi"},
+                     {"role": "tool", "content": "res"}],
+        )
+        msgs = state["requests"][-1][2].get("messages") or []
+        check(
+            "llm contract: history после system/user",
+            [msg.get("role") for msg in msgs]
+            == ["system", "user", "assistant", "tool"],
+            repr([msg.get("role") for msg in msgs]),
+        )
+
+        # 401 -> HttpError; POST не ретраится (метод не идемпотентен)
+        state["responses"]["/v1/chat/completions"] = (
+            401, {"error": {"message": "bad key"}}
+        )
+        n_before = len(state["requests"])
+        try:
+            client.chat("s", "u")
+            check("llm contract: openai 401 -> HttpError, одна попытка",
+                  False, "no exception")
+        except m.HttpError as exc:
+            check(
+                "llm contract: openai 401 -> HttpError, одна попытка",
+                getattr(exc, "code", None) == 401
+                and len(state["requests"]) - n_before == 1,
+                f"code={getattr(exc, 'code', None)} "
+                f"requests={len(state['requests']) - n_before}",
+            )
+
+        # 429 на POST — без повтора (ретраи только для идемпотентных)
+        state["responses"]["/v1/chat/completions"] = (
+            429, {"error": "rate limited"}
+        )
+        n_before = len(state["requests"])
+        try:
+            client.chat("s", "u")
+            check("llm contract: openai 429 -> HttpError, POST без ретрая",
+                  False, "no exception")
+        except m.HttpError as exc:
+            check(
+                "llm contract: openai 429 -> HttpError, POST без ретрая",
+                getattr(exc, "code", None) == 429
+                and len(state["requests"]) - n_before == 1,
+                f"code={getattr(exc, 'code', None)} "
+                f"requests={len(state['requests']) - n_before}",
+            )
+
+        # отмена до отправки запроса
+        ev = threading.Event()
+        ev.set()
+        n_before = len(state["requests"])
+        try:
+            client.chat("s", "u", cancel=ev)
+            check(
+                "llm contract: cancel до запроса -> InterruptedError, запрос не отправлен",
+                False, "no exception",
+            )
+        except InterruptedError:
+            check(
+                "llm contract: cancel до запроса -> InterruptedError, запрос не отправлен",
+                len(state["requests"]) == n_before,
+                f"requests={len(state['requests']) - n_before}",
+            )
+
+        # неизвестный провайдер -> ValueError
+        try:
+            m.LLMClient("grok", base, "m").chat("s", "u")
+            check("llm contract: неизвестный провайдер -> ValueError",
+                  False, "no exception")
+        except ValueError:
+            check("llm contract: неизвестный провайдер -> ValueError", True, "")
+    finally:
+        m.throttle = orig_throttle
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
 
 
 def run_all():
@@ -2690,6 +4431,11 @@ def run_all():
     plugin.execute()
 
     static_lints(m)
+    ssrf_checks(m)
+    cancel_transport_checks(m)
+    policy_priority_checks(m)
+    apply_safety_checks(m)
+    payload_provider_checks(m)
     xedit_gen_lints(m)
     worker_gui_thread_lint(m)
     tree_role_lints(m)
@@ -2701,14 +4447,22 @@ def run_all():
     feature_checks(m)
     nexus_cascade_checks(m, plugin, plugin.dialog)
     probe_status_checks(m, plugin, plugin.dialog)
+    probe_fingerprint_checks(m, plugin, plugin.dialog)
+    lifecycle_checks(m, plugin)
     wizard_populate_checks(m, plugin, plugin.dialog)
     desc_cascade_checks(m, plugin, plugin.dialog)
     autoselect_gate_checks(m, plugin, plugin.dialog)
     desc_source_checks(m, plugin, plugin.dialog)
     autoselect_apply_checks(m, plugin, plugin.dialog)
+    autoselect_confirm_checks(m, plugin, plugin.dialog)
     theme_checks(m)
     mcp_checks(m, plugin, plugin.dialog)
     mcp_v23_checks(m, plugin, plugin.dialog)
+    main_thread_dispatch_checks(m, plugin)
+    gql_transport_checks(m)
+    miss_cache_checks(m, plugin, plugin.dialog)
+    setup_wizard_checks(m, plugin, plugin.dialog)
+    llm_contract_checks(m)
 
     failed = [r for r in RESULTS if not r[1]]
     print()
@@ -2722,6 +4476,201 @@ def run_all():
     return 0
 
 
+
+
+def policy_priority_checks(m):
+    """P1-3: ровно одно правило на запись — цепочка if/else if,
+    детерминированный tie-break, fallback pick_from, forward_fields
+    отклоняется валидатором."""
+    # две политики с одной сигнатурой: приоритет 80 (pick_from A.esp)
+    # против 20 (forward B.esp)
+    pol_a = m.Policy(id="polA", name="A", version="1.0", author="t",
+                     description="", rules=[
+        m.PolicyRule(id="r1", signature="WEAP", operation="pick_from",
+                     priority=80, match={"source_plugin": ["A.esp"]})])
+    pol_b = m.Policy(id="polB", name="B", version="1.0", author="t",
+                     description="", rules=[
+        m.PolicyRule(id="r2", signature="WEAP", operation="forward",
+                     priority=20, match={"winner_plugin": ["B.esp"]})])
+    script = m.PolicyCompiler.compile([pol_b, pol_a], "Overlap")
+
+    check("P1-3: один блок на сигнатуру (if/else if цепочка)",
+          script.count("if sig = 'WEAP' then begin") == 1
+          and script.count("else if") == 1,
+          "sig-blocks=%d, else-if=%d" % (
+              script.count("if sig = 'WEAP'"), script.count("else if")))
+    check("P1-3: высший приоритет идёт первым",
+          script.index("A.esp") < script.index("B.esp"), "")
+    check("P1-3: сообщение о промахе всей цепочки",
+          "SKIP (no applicable rule)" in script, "")
+    check("P1-3: без копирования всей записи (forward_fields)",
+          "Copied (whole record)" not in script, "")
+
+    # tie-break при равном приоритете — детерминированный (policy id)
+    pol_x = m.Policy(id="zzz", name="X", version="1.0", author="t",
+                     description="", rules=[
+        m.PolicyRule(id="rx", signature="ARMO", operation="winner",
+                     priority=50)])
+    pol_y = m.Policy(id="aaa", name="Y", version="1.0", author="t",
+                     description="", rules=[
+        m.PolicyRule(id="ry", signature="ARMO", operation="winner",
+                     priority=50)])
+    script2 = m.PolicyCompiler.compile([pol_x, pol_y], "Tie")
+    check("P1-3: tie-break по id политики детерминирован",
+          script2.index("[aaa]") < script2.index("[zzz]"), "")
+
+    # pick_from с несколькими источниками: fallback по всем source_plugin
+    pol_multi = m.Policy(id="polM", name="M", version="1.0", author="t",
+                         description="", rules=[
+        m.PolicyRule(id="rm", signature="NPC_", operation="pick_from",
+                     priority=60,
+                     match={"source_plugin": ["M1.esp", "M2.esp"]})])
+    script3 = m.PolicyCompiler.compile([pol_multi], "MultiSrc")
+    check("P1-3: pick_from с несколькими источниками — fallback",
+          "GetOverrideInFile(e, 'M2.esp')" in script3
+          and "if not Assigned(src) then begin" in script3, "")
+
+    # валидатор: forward_fields пропускается с явной причиной
+    v_dir = _tmp("mo2-ff-")
+    pol_file = Path(v_dir) / "ff.json"
+    pol_file.write_text(json.dumps({
+        "schema": m.POLICY_SCHEMA_VERSION,
+        "id": "ffp", "name": "ff", "version": "1.0", "author": "t",
+        "description": "",
+        "rules": [
+            {"id": "ok1", "signature": "WEAP", "operation": "winner",
+             "priority": 10},
+            {"id": "bad1", "signature": "ARMO",
+             "operation": "forward_fields", "priority": 10},
+        ],
+    }), encoding="utf-8")
+    vloader = m.PolicyLoader(v_dir)
+    vloader.load_all()
+    ff_errs = [e for e in vloader.errors
+               if e[0] == "policy_rule_skipped"
+               and "forward_fields" in str(e[1].get("reason", ""))]
+    pol = vloader.policies.get("ffp")
+    check("P1-3: валидатор отклоняет forward_fields с явной причиной",
+          len(ff_errs) == 1 and pol is not None and len(pol.rules) == 1,
+          "errors=%s rules=%s" % (
+              ff_errs[:1],
+              [r.id for r in pol.rules] if pol else None))
+
+
+def cancel_transport_checks(m):
+    """P1-7: отменяемый транспорт — worker освобождается сразу после cancel."""
+    import http.server
+    import queue
+
+    # --- 1. MCP (внешний сервер): отмена во время ожидания ответа ---
+    class _FakeStdin:
+        def write(self, data):
+            pass
+        def flush(self):
+            pass
+
+    mcp = m.MCPClient()
+    srv = m.MCPServer("slow", "fake-cmd")
+    srv.active = True
+    srv.lines = queue.Queue()
+    srv.process = types.SimpleNamespace(stdin=_FakeStdin())
+    mcp.servers["slow"] = srv
+
+    ev = threading.Event()
+    box: dict = {}
+
+    def run_mcp():
+        try:
+            box["res"] = mcp.tools_call("slow", "sleep", {}, cancel=ev)
+        except BaseException as exc:
+            box["exc"] = exc
+
+    th = threading.Thread(target=run_mcp, daemon=True)
+    t0 = time.time()
+    th.start()
+    time.sleep(0.3)
+    ev.set()
+    th.join(timeout=3.0)
+    check("MCP cancel: worker освобождён < 3 с", not th.is_alive(),
+          "%.2f с" % (time.time() - t0))
+    check("MCP cancel: InterruptedError, без успешного ответа",
+          isinstance(box.get("exc"), InterruptedError) and "res" not in box,
+          repr(box.get("exc") if "exc" in box else box.get("res")))
+
+    # --- 2. Уже отменённый запрос падает сразу ---
+    ev2 = threading.Event()
+    ev2.set()
+    try:
+        mcp.tools_call("slow", "x", {}, cancel=ev2)
+        check("MCP cancel: пред-отменённый запрос падает сразу", False,
+              "исключения нет")
+    except InterruptedError:
+        check("MCP cancel: пред-отменённый запрос падает сразу", True, "")
+
+    # --- 3. LLM: медленный локальный сервер + отмена (trusted localhost) ---
+    class _SlowHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            time.sleep(8)
+            body = json.dumps({"message": {"content": "late"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        client = m.LLMClient(
+            provider="ollama", base_url="http://127.0.0.1:%d" % port,
+            model="test", timeout=30,
+        )
+        ev3 = threading.Event()
+        box3: dict = {}
+
+        def run_llm():
+            try:
+                box3["res"] = client.chat("sys", "usr", cancel=ev3)
+            except BaseException as exc:
+                box3["exc"] = exc
+
+        th3 = threading.Thread(target=run_llm, daemon=True)
+        t0 = time.time()
+        th3.start()
+        time.sleep(0.5)
+        ev3.set()
+        th3.join(timeout=3.0)
+        check("LLM cancel: worker освобождён < 3 с", not th3.is_alive(),
+              "%.2f с" % (time.time() - t0))
+        check("LLM cancel: InterruptedError, без успешного ответа",
+              isinstance(box3.get("exc"), InterruptedError) and "res" not in box3,
+              repr(box3.get("exc") if "exc" in box3 else box3.get("res")))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # --- 4. trusted: localhost разрешён пользовательскому провайдеру ---
+    try:
+        m._http_request("http://127.0.0.1:%d/x" % port, trusted=True,
+                        max_retries=0, timeout=2)
+        check("trusted: localhost не блокируется (port закрыт — это ок)",
+              True, "")
+    except ValueError:
+        check("trusted: localhost не блокируется (port закрыт — это ок)",
+              False, "ValueError: приватный хост заблокирован")
+    except m.HttpError:
+        check("trusted: localhost не блокируется (port закрыт — это ок)",
+              True, "")
+    # --- 5. untrusted по-прежнему режет loopback ---
+    try:
+        m._http_request("http://127.0.0.1:9/x", max_retries=0, timeout=2)
+        check("untrusted: loopback по-прежнему заблокирован", False,
+              "исключения нет")
+    except ValueError:
+        check("untrusted: loopback по-прежнему заблокирован", True, "")
 
 
 def main():

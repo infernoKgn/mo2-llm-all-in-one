@@ -1,0 +1,14 @@
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/writing-plugins.html
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/plugin-types.html
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/setup-tools.html
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/faq.html
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/index.html
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/autoapi/mobase/index.html
+https://raw.githubusercontent.com/ModOrganizer2/python-plugins-doc/master/autoapi/mobase/widgets/index.html
+https://raw.githubusercontent.com/ModOrganizer2/modorganizer-plugin_python/master/src/runner/pythonrunner.cpp
+https://raw.githubusercontent.com/ModOrganizer2/modorganizer-plugin_python/master/src/runner/pythonutils.cpp
+https://raw.githubusercontent.com/ModOrganizer2/modorganizer-plugin_python/master/tests/python/test_organizer.py
+https://raw.githubusercontent.com/ModOrganizer2/modorganizer-plugin_python/master/tests/python/test_qt.py
+https://raw.githubusercontent.com/ModOrganizer2/modorganizer-plugin_python/master/tests/python/test_argument_wrapper.py
+https://raw.githubusercontent.com/ModOrganizer2/modorganizer-plugin_python/master/tests/python/test_functional.py
+https://api.github.com/repos/ModOrganizer2/modorganizer-uibase/git/trees/master?recursive=1

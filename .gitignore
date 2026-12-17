@@ -23,6 +23,8 @@ venv/
 # Local research and scratch probes
 docs/raw/
 tools/
+debug_gql_case.py
+test_gql_probe.py
 
 # Build artifacts
 dist/

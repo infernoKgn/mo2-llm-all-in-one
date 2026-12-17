@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 MO2 LLM All-in-One
-Версия: 2.0.0
+Версия: 3.0.0
 
 Плагин Mod Organizer 2:
 - Ollama / LM Studio
@@ -19,11 +19,16 @@ from __future__ import annotations
 
 import atexit
 import base64
+import ctypes
+import hashlib
 import html
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import shutil
+import socket
 import sys
 import re
 import queue
@@ -35,7 +40,10 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 import hmac
@@ -68,7 +76,7 @@ def _walk_stop():
 
 try:
     from PyQt6.QtCore import (
-        Qt, QThread, pyqtSignal, QTimer, QSettings, QRect,
+        Qt, QObject, QThread, pyqtSignal, QTimer, QSettings, QRect,
     )
     from PyQt6.QtGui import (
         QKeySequence, QShortcut, QIcon, 
@@ -91,7 +99,7 @@ try:
 except ImportError as qt6_error:
     try:
         from PyQt5.QtCore import (
-            Qt, QThread, pyqtSignal, QTimer, QSettings, QRect,
+            Qt, QObject, QThread, pyqtSignal, QTimer, QSettings, QRect,
         )
         from PyQt5.QtGui import (
             QKeySequence, QShortcut, QIcon, QBrush, QColor, QFont,
@@ -119,7 +127,7 @@ except ImportError as qt6_error:
         )
 
 PLUGIN_NAME = "MO2 LLM All-in-One"
-VERSION = "2.3.0"
+VERSION = "3.0.0"
 
 DEFAULT_SYSTEM_PROMPT = '''You are an assistant for Mod Organizer 2 and Bethesda modding.
 Answer in a practical and technically accurate way.
@@ -219,8 +227,10 @@ Do not write out your reasoning. Just call the tool.
 SKYRIM PLUGIN TYPES (terminology):
 - .esm = MASTER file (Skyrim.esm, Treescale.esm, ccBGSSSE001-Fish.esm)
 - .esp = regular plugin
-- .esl = LIGHT plugin (extension is .esl, not .esp)
-- "Light" refers ONLY to .esl files, never to .esm
+- .esl = light plugin by extension (xwem format)
+- Light status comes from the plugin's HEADER FLAG, not the extension:
+  an .esp can be flagged light (ESPFE). Trust the is_light field /
+  light_flagged count in the data, not the file extension.
 - Do not call .esm files "light" or "light plugins"
 
 USSEP POSITION IN LOAD ORDER:
@@ -309,7 +319,208 @@ DEFAULTS = {
     "patch_esl": False,
     "auto_tools": True,
     "enrich_descriptions": True,
+    # Разрешение показывать LLM мутирующие инструменты (изменение
+    # профиля/плагинов). Каждый такой вызов всё равно требует явного
+    # подтверждения пользователя (P0-1).
+    "allow_write_tools": False,
+    "safe_mode": False,
+    "audit_enabled": True,
+    "context_token_budget": 6000,
+    "description_cache_ttl_hours": 168,
+    "network_request_budget": 10,
+    # Идея 16: мастер первичной настройки пройден — не автооткрывать.
+    "setup_done": False,
 }
+
+SETTING_TYPES = {
+    "auto_tools": "bool",
+    "enrich_descriptions": "bool",
+    "allow_write_tools": "bool",
+    "safe_mode": "bool",
+    "audit_enabled": "bool",
+    "patch_esl": "bool",
+    "llm_timeout": "int",
+    "llm_max_tokens": "int",
+    "context_token_budget": "int",
+    "description_cache_ttl_hours": "int",
+    "network_request_budget": "int",
+    "setup_done": "bool",
+}
+
+
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return bool(value)
+
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class AppConfig:
+    """Typed settings snapshot; one normalization path for UI and workers."""
+
+    values: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_mapping(cls, raw: dict) -> "AppConfig":
+        out: dict = {}
+        for key, default in DEFAULTS.items():
+            value = raw.get(key, default)
+            kind = SETTING_TYPES.get(key)
+            if kind == "bool":
+                out[key] = _coerce_bool(value, bool(default))
+            elif kind == "int":
+                out[key] = _coerce_int(value, int(default))
+            else:
+                out[key] = default if value is None else value
+        return cls(out)
+
+    def as_dict(self) -> dict:
+        return dict(self.values)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.values.get(key, default)
+
+    def bool(self, key: str) -> bool:
+        return bool(self.values.get(key, DEFAULTS.get(key, False)))
+
+    def integer(self, key: str) -> int:
+        return int(self.values.get(key, DEFAULTS.get(key, 0)) or 0)
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    schema: dict
+    mutating: bool = False
+    impact: str = "read"
+    trusted_for_llm: bool = True
+
+
+@dataclass
+class ScanResult:
+    paths: list = field(default_factory=list)
+    note: str = ""
+    stats: dict = field(default_factory=dict)
+    error: str = ""
+
+
+@dataclass
+class ApprovalRequest:
+    name: str
+    arguments: dict
+    done: threading.Event = field(default_factory=threading.Event)
+    approved: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Secrets: DPAPI on Windows, legacy plaintext fallback elsewhere
+# ---------------------------------------------------------------------------
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi_transform(data: bytes, protect: bool) -> Optional[bytes]:
+    """Encrypt/decrypt with the current Windows user's DPAPI key."""
+    if os.name != "nt":
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        buf = ctypes.create_string_buffer(data, len(data))
+        blob_in = _DataBlob(len(data), buf)
+        blob_out = _DataBlob()
+        flags = 0x01  # CRYPTPROTECT_UI_FORBIDDEN
+        fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+        kwargs = (ctypes.byref(blob_in), None, None, None, None, flags,
+                  ctypes.byref(blob_out))
+        if not fn(*kwargs):
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+    except Exception as exc:
+        log_error(f"secret storage DPAPI: {safe_error(exc)}")
+        return None
+
+
+def protect_secret(text: str) -> Optional[str]:
+    if not text or os.name != "nt":
+        return None
+    blob = _dpapi_transform(text.encode("utf-8"), True)
+    if not blob:
+        return None
+    return "dpapi:" + base64.b64encode(blob).decode("ascii")
+
+
+def unprotect_secret(token: str) -> Optional[str]:
+    if not token or not token.startswith("dpapi:") or os.name != "nt":
+        return None
+    try:
+        raw = base64.b64decode(token[6:].encode("ascii"), validate=True)
+        data = _dpapi_transform(raw, False)
+        return data.decode("utf-8") if data is not None else None
+    except Exception:
+        return None
+
+
+_SECRET_KEYS = ("llm_api_key", "nexus_key")
+
+
+# ---------------------------------------------------------------------------
+# Audit log and appversion helpers
+# ---------------------------------------------------------------------------
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class AuditLog:
+    """Append-only JSONL log for actions that can change the MO2 profile."""
+
+    def __init__(self, path: Path, enabled: bool = True):
+        self.path = Path(path)
+        self.enabled = enabled
+        self.lock = threading.Lock()
+
+    def write(self, event: str, **fields: Any) -> None:
+        if not self.enabled:
+            return
+        record = {"ts": _utc_now(), "event": str(event)[:80]}
+        for key, value in fields.items():
+            if key.lower() in ("api_key", "token", "password", "authorization"):
+                value = "[redacted]"
+            text = value if isinstance(value, (int, float, bool, type(None))) else str(value)
+            if isinstance(text, str) and len(text) > 800:
+                text = text[:800] + "..."
+            record[key] = text
+        line = json.dumps(record, ensure_ascii=False)
+        try:
+            with self.lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+        except Exception as exc:
+            log_error(f"audit log write: {safe_error(exc)}")
+
+
+APP_VERSION = VERSION
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -459,9 +670,255 @@ def log_error(message: str) -> None:
 def safe_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
+
+# ---------------------------------------------------------------------------
+# P1-8: main-thread диспетчер для mobase-вызовов
+# ---------------------------------------------------------------------------
+
+class _DispatchJob:
+    """Один замаршалированный вызов: GUI-поток исполняет fn и пишет результат."""
+
+    __slots__ = ("fn", "args", "kwargs", "timeout", "done", "result", "error")
+
+    def __init__(self, fn, args: tuple, kwargs: dict, timeout: float):
+        self.fn = fn
+        self.args = args
+        self.kwargs = kwargs
+        self.timeout = timeout
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
+
+    def run(self) -> None:
+        # опоздавшее исполнение (вызывающий уже отвалился по таймауту) —
+        # не исполняем: результат уже никому не нужен.
+        if self.done.is_set():
+            return
+        try:
+            self.result = self.fn(*self.args, **self.kwargs)
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            self.done.set()
+
+
+_PLAIN_TYPES = (
+    str, bytes, bytearray, int, float, bool, complex,
+    list, tuple, dict, set, frozenset, range, type(None),
+)
+
+
+class _CrossThreadProxy:
+    """Прокси C++-объекта, возвращённого из mobase (IMod, IModList, ...).
+
+    Весь доступ к атрибутам и dunder-вызовы маршалируются в GUI-поток через
+    диспетчер — C++-объект никогда не трогают из рабочего потока. Плоские
+    данные возвращаются как есть (снимок).
+    """
+
+    def __init__(self, dispatcher: "MainThreadDispatcher", obj: Any):
+        object.__setattr__(self, "_d", dispatcher)
+        object.__setattr__(self, "_obj", obj)
+
+    def _call(self, name: str, *args, **kwargs):
+        d = object.__getattribute__(self, "_d")
+        obj = object.__getattribute__(self, "_obj")
+        return d.call(lambda: getattr(obj, name)(*args, **kwargs))
+
+    def __getattr__(self, name: str):
+        def caller(*args, **kwargs):
+            return self._call(name, *args, **kwargs)
+        return caller
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        d = object.__getattribute__(self, "_d")
+        obj = object.__getattribute__(self, "_obj")
+        d.call(lambda: setattr(obj, name, value))
+
+    def __str__(self) -> str:
+        return str(self._call("__str__"))
+
+    def __repr__(self) -> str:
+        return self._call("__repr__")
+
+    def __bool__(self) -> bool:
+        return bool(self._call("__bool__"))
+
+    def __len__(self) -> int:
+        return int(self._call("__len__"))
+
+    def __iter__(self):
+        obj = object.__getattribute__(self, "_obj")
+        d = object.__getattribute__(self, "_d")
+        return iter(d.call(lambda: list(obj)))
+
+    def __eq__(self, other: Any) -> bool:
+        return bool(self._call("__eq__", other))
+
+    def __ne__(self, other: Any) -> bool:
+        return not self.__eq__(other)
+
+    def __hash__(self) -> int:
+        return int(self._call("__hash__"))
+
+    def __int__(self) -> int:
+        return int(self._call("__int__"))
+
+    def __float__(self) -> float:
+        return float(self._call("__float__"))
+
+    def __contains__(self, item: Any) -> bool:
+        return bool(self._call("__contains__", item))
+
+    def __getitem__(self, key: Any):
+        return self._call("__getitem__", key)
+
+
+def _guard_result(d: "MainThreadDispatcher", result: Any,
+                  _depth: int = 0) -> Any:
+    """Обёртнуть результат mobase-вызова: list/dict обходятся, C++-объекты
+    получают прокси. Рабочие потоки получают снимок плоских данных."""
+    if _depth > 4:
+        return result
+    if isinstance(result, (list, tuple)):
+        return type(result)(_guard_result(d, x, _depth + 1) for x in result)
+    if isinstance(result, dict):
+        return {k: _guard_result(d, v, _depth + 1)
+                for k, v in result.items()}
+    if isinstance(result, _PLAIN_TYPES):
+        return result
+    return _CrossThreadProxy(d, result)
+
+
+class GuardedOrganizer:
+    """P1-8: прозрачный прокси mobase.IOrganizer.
+
+    Ставится в plugin.organizer внутри init(). Все вызовы методов
+    organizer идут через диспетчер: GUI-поток — прямое исполнение;
+    рабочий/HTTP-поток — маршалинг в GUI-поток. Результаты с C++-объектами
+    оборачиваются в _CrossThreadProxy, так что рабочий поток получает
+    снимок плоских данных.
+    """
+
+    def __init__(self, dispatcher: "MainThreadDispatcher", organizer: Any):
+        object.__setattr__(self, "_d", dispatcher)
+        object.__setattr__(self, "_org", organizer)
+
+    def __getattr__(self, name: str):
+        d = object.__getattribute__(self, "_d")
+        org = object.__getattribute__(self, "_org")
+        attr = getattr(org, name)  # чтение атрибута, без вызова
+        if not callable(attr):
+            # свойства/поля (в т.ч. тестовые .store) — отдаём как есть
+            return attr
+
+        def caller(*args, **kwargs):
+            result = d.call(lambda: getattr(org, name)(*args, **kwargs))
+            return _guard_result(d, result)
+
+        return caller
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        d = object.__getattribute__(self, "_d")
+        org = object.__getattribute__(self, "_org")
+        d.call(lambda: setattr(org, name, value))
+
+    def __repr__(self) -> str:
+        org = object.__getattribute__(self, "_org")
+        return "<GuardedOrganizer %r>" % (org,)
+
+
+class MainThreadDispatcher:
+    """P1-8: единый диспетчер mobase-вызовов.
+
+    C++ API MO2 (organizer.modList()/pluginList()/getMod()/setState()/...)
+    не thread-safe: рабочие потоки и HTTP-поток bridge могут трогать его
+    только из GUI-потока. Диспетчер:
+
+    * в GUI-потоке — исполняет вызов напрямую
+      (threading.current_thread() is main_thread);
+    * в остальных — маршалит вызов к receiver-QObject (MainDialog) через
+      queued-сигнал dispatch_job и ждёт threading.Event с таймаутом;
+    * если receiver нет (диалог не открыт / офлайн-проверка) — исполняет
+      напрямую и один раз логирует предупреждение.
+
+    debug=True логирует каждый межпоточный вызов (аудит thread-affinity).
+    """
+
+    def __init__(self, receiver: Any = None, timeout: float = 15.0,
+                 debug: bool = False) -> None:
+        self.main_thread = threading.main_thread()
+        self.timeout = float(timeout)
+        self.debug = bool(debug)
+        self.cross_thread_calls = 0
+        self.timeouts = 0
+        self._receiver: Any = None
+        self._no_receiver_warned = False
+        if receiver is not None:
+            self.attach_receiver(receiver)
+
+    def attach_receiver(self, receiver: Any) -> bool:
+        """Привязать GUI-QObject с сигналом dispatch_job и слотом
+        _run_dispatch_job (MainDialog)."""
+        signal = getattr(receiver, "dispatch_job", None)
+        slot = getattr(receiver, "_run_dispatch_job", None)
+        if signal is None or slot is None or not hasattr(signal, "connect"):
+            return False
+        try:
+            signal.connect(slot)
+        except Exception as exc:
+            log_error("dispatcher: dispatch_job connect: %s" % safe_error(exc))
+            return False
+        self._receiver = receiver
+        return True
+
+    def on_main_thread(self) -> bool:
+        return threading.current_thread() is self.main_thread
+
+    def call(self, fn: Callable[..., Any], *args,
+             timeout: Optional[float] = None, **kwargs) -> Any:
+        if self.on_main_thread():
+            return fn(*args, **kwargs)
+        self.cross_thread_calls += 1
+        if self.debug:
+            log_info("P1-8 thread-affinity: call from %s"
+                     % threading.current_thread().name)
+        receiver = self._receiver
+        if receiver is None:
+            if not self._no_receiver_warned:
+                self._no_receiver_warned = True
+                log_error("P1-8: GUI receiver not attached - "
+                          "cross-thread call executed directly")
+            return fn(*args, **kwargs)
+        wait_for = float(timeout) if timeout else self.timeout
+        job = _DispatchJob(fn, args, kwargs, wait_for)
+        # Реальный Qt: emit из не-GUI потока в GUI-получатель даёт queued
+        # connection — слот исполняется в GUI-потоке. Тестовый стенд
+        # (заглушённый pyqtSignal): слот исполняется синхронно — механика
+        # та же (job.done.wait → результат/исключение).
+        receiver.dispatch_job.emit(job)
+        if not job.done.wait(wait_for + 1.0):
+            self.timeouts += 1
+            raise TimeoutError(
+                "P1-8: dispatcher timeout (%.1fs)" % wait_for)
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+
+def _safe_json_dump(obj: Any) -> str:
+    """json.dumps без права упасть: для логов/аудита/диалогов."""
+    try:
+        return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        return repr(obj)
+
     
 _MAX_POST_BYTES = 64 * 1024
 _BRIDGE_MAX_CACHE_ENTRIES = 500
+# Идея 11b: негативный кэш промахов обогащения — сколько секунд
+# «ничего не найдено» считается актуальным (24 ч).
+_MISS_TTL_SECONDS = 24 * 3600
 
 class _BridgeServer(HTTPServer):
     allow_reuse_address = True
@@ -806,9 +1263,59 @@ class _ColoredTextEdit(QTextEdit):
 
 _MAX_BODY_BYTES = 1_500_000
 _MIN_REQUEST_GAP = 1.2          # троттл исходящих запросов (DDG/Nexus)
+_ALLOWED_OUTBOUND_PORTS = (80, 443)
+_IDEMPOTENT_METHODS = ("GET", "HEAD", "OPTIONS")
 _net_lock = threading.Lock()
 _last_request_ts = 0.0
 _ddg_blocked_until = 0.0        # капча/anomaly -> пауза на весь проход
+
+
+def _check_cancel(cancel: Optional[threading.Event]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("operation cancelled / операция отменена")
+
+
+def _sleep_cancel(seconds: float, cancel: Optional[threading.Event]) -> None:
+    if seconds <= 0:
+        _check_cancel(cancel)
+        return
+    if cancel is None:
+        time.sleep(seconds)
+        return
+    if cancel.wait(seconds):
+        raise InterruptedError("operation cancelled / операция отменена")
+
+
+def _run_cancellable(fn: Callable[[], Any],
+                     cancel: Optional[threading.Event]) -> Any:
+    """Run a blocking call so cancellation returns promptly to the UI.
+
+    The daemon I/O thread may still finish its socket timeout in the background,
+    but no retry/processing happens after cancellation and the worker is freed.
+    """
+    if cancel is None:
+        return fn()
+    _check_cancel(cancel)
+    box: queue.Queue = queue.Queue(maxsize=1)
+
+    def target() -> None:
+        try:
+            box.put((True, fn()))
+        except BaseException as exc:  # propagate to caller
+            box.put((False, exc))
+
+    threading.Thread(target=target, daemon=True, name="mo2-cancellable-io").start()
+    while True:
+        if cancel.is_set():
+            raise InterruptedError("operation cancelled / операция отменена")
+        try:
+            ok, value = box.get(timeout=0.1)
+            if ok:
+                return value
+            raise value
+        except queue.Empty:
+            continue
+
 
 class HttpError(RuntimeError):
     """HTTP-ответ с кодом; retry_after — из Retry-After (сек)."""
@@ -821,42 +1328,94 @@ class HttpError(RuntimeError):
         self.body = body
         self.retry_after = retry_after
 
-def throttle(gap: float = _MIN_REQUEST_GAP) -> None:
+
+def throttle(gap: float = _MIN_REQUEST_GAP,
+             cancel: Optional[threading.Event] = None) -> None:
     """Не чаще одного внешнего запроса каждые gap секунд."""
     global _last_request_ts
     with _net_lock:
         wait = _last_request_ts + gap - time.time()
         _last_request_ts = max(_last_request_ts, time.time()) + gap
     if wait > 0:
-        time.sleep(min(wait, 10.0))
+        _sleep_cancel(min(wait, 10.0), cancel)
+    else:
+        _check_cancel(cancel)
+
+
+def _is_private_ip(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return False
+    return not ip.is_global
+
 
 def _is_private_host(url: str) -> bool:
-    """loopback / link-local / private — защита от SSRF через редиректы."""
+    """Literal loopback/private/local host check (no DNS)."""
     try:
-        import ipaddress
-        host = urllib.parse.urlparse(url).hostname or ""
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
         if not host:
-            return False
-        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
             return True
-        if host.startswith(("127.", "10.", "192.168.", "172.16.", "169.254.")):
+        if host in ("localhost", "0.0.0.0", "::1") or host.endswith(
+                (".localhost", ".local", ".internal", ".home.arpa")):
             return True
         try:
-            return ipaddress.ip_address(host).is_private
-        except ValueError:
+            return _is_private_ip(host)
+        except Exception:
             return False
     except Exception:
-        return False
+        return True
+
+
+def _validate_outbound_url(url: str, resolve_dns: bool = True) -> None:
+    """Reject non-public destinations before sockets are opened.
+
+    Validates scheme, port, literal address and every DNS answer. This closes
+    the original-URL hole and hostnames that resolve to loopback/RFC1918.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("only http/https URLs are allowed")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("URL has no host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid URL port") from exc
+    if port is not None and port not in _ALLOWED_OUTBOUND_PORTS:
+        raise ValueError("outbound port is not allowed")
+    if _is_private_host(url):
+        raise ValueError("private or local host is blocked")
+    if not resolve_dns:
+        return
+    service_port = port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, service_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise HttpError(0, f"DNS resolution failed: {exc}") from exc
+    addresses = {info[4][0] for info in infos}
+    if not addresses:
+        raise HttpError(0, "DNS returned no addresses")
+    for addr in addresses:
+        if _is_private_ip(addr):
+            raise ValueError("host resolves to a private address")
+
 
 class _NoPrivateRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if _is_private_host(newurl):
+        try:
+            _validate_outbound_url(newurl, resolve_dns=True)
+        except Exception as exc:
             raise urllib.error.HTTPError(
-                newurl, code, "redirect to private host", headers, fp
+                newurl, 403, f"redirect blocked: {exc}", headers, fp
             )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+
 _opener = urllib.request.build_opener(_NoPrivateRedirect())
+
 
 def _http_request(
     url: str,
@@ -864,9 +1423,21 @@ def _http_request(
     data: Optional[bytes] = None,
     headers: Optional[dict] = None,
     timeout: int = 30,
+    cancel: Optional[threading.Event] = None,
+    max_retries: int = 2,
+    trusted: bool = False,
 ) -> tuple:
+    _check_cancel(cancel)
+    if trusted:
+        # P1-1: trusted — пользовательский LLM-провайдер (Ollama/LM Studio/
+        # Strata могут жить на localhost:11434/1234). Проверяем только схему;
+        # приватные адреса/порты здесь — осознанный выбор пользователя.
+        if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+            raise ValueError("only http/https URLs are allowed")
+    else:
+        _validate_outbound_url(url, resolve_dns=True)
     request_headers = {
-        "User-Agent": "MO2-LLM-All-in-One/2.0",
+        "User-Agent": f"MO2-LLM-All-in-One/{VERSION}",
         "Accept": "*/*",
     }
     if headers:
@@ -875,12 +1446,23 @@ def _http_request(
     request = urllib.request.Request(
         url, data=data, headers=request_headers, method=method,
     )
+    idempotent = method.upper() in _IDEMPOTENT_METHODS
+    retries = max_retries if idempotent else 0
 
-    for attempt in range(3):
-        throttle()
+    def open_once() -> tuple:
+        with _opener.open(request, timeout=timeout) as response:
+            return (
+                response.status,
+                response.read(_MAX_BODY_BYTES),
+                dict(response.headers),
+            )
+
+    for attempt in range(retries + 1):
+        throttle(cancel=cancel)
         try:
-            with _opener.open(request, timeout=timeout) as response:
-                return response.status, response.read(_MAX_BODY_BYTES), dict(response.headers)
+            return _run_cancellable(open_once, cancel)
+        except InterruptedError:
+            raise
         except urllib.error.HTTPError as exc:
             body = ""
             try:
@@ -890,20 +1472,24 @@ def _http_request(
             retry_after = 0.0
             try:
                 retry_after = float(exc.headers.get("Retry-After", "0") or 0)
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
             code = getattr(exc, "code", 0)
-            if code in (429, 500, 502, 503, 504) and attempt < 2:
+            if code in (429, 500, 502, 503, 504) and attempt < retries:
                 pause = min(max(retry_after, 2.0) * (attempt + 1), 30.0)
                 log_error(f"HTTP {code}, retry in {pause:.0f}s")
-                time.sleep(pause)
+                _sleep_cancel(pause, cancel)
                 continue
             raise HttpError(code, body, retry_after) from exc
         except urllib.error.URLError as exc:
-            if attempt < 2:
-                time.sleep(1.0 * (attempt + 1))
+            if attempt < retries:
+                _sleep_cancel(1.0 * (attempt + 1), cancel)
                 continue
-            raise HttpError(0, str(exc.reason) if hasattr(exc, "reason") else str(exc)) from exc
+            reason = str(exc.reason) if hasattr(exc, "reason") else str(exc)
+            raise HttpError(0, reason) from exc
+
+    raise HttpError(0, "request retry loop exhausted")
+
 
 def _http_json(
     url: str,
@@ -911,6 +1497,8 @@ def _http_json(
     payload: Optional[dict] = None,
     headers: Optional[dict] = None,
     timeout: int = 30,
+    cancel: Optional[threading.Event] = None,
+    trusted: bool = False,
 ) -> Any:
     data = None
     request_headers = dict(headers or {})
@@ -921,9 +1509,11 @@ def _http_json(
 
     _, raw, _ = _http_request(
         url, method=method, data=data,
-        headers=request_headers, timeout=timeout,
+        headers=request_headers, timeout=timeout, cancel=cancel,
+        trusted=trusted,
     )
     return json.loads(raw.decode("utf-8", errors="replace"))
+
 
 def _http_text(
     url: str,
@@ -931,10 +1521,13 @@ def _http_text(
     timeout: int = 30,
     method: str = "GET",
     data: Optional[bytes] = None,
+    cancel: Optional[threading.Event] = None,
+    trusted: bool = False,
 ) -> str:
     _, raw, response_headers = _http_request(
         url, method=method, data=data,
-        headers=headers, timeout=timeout,
+        headers=headers, timeout=timeout, cancel=cancel,
+        trusted=trusted,
     )
 
     charset = "utf-8"
@@ -1231,7 +1824,7 @@ class WebTools:
                     r'<meta\s+' + re.escape(attr) +
                     r'\s+content="([^"]+)"',
                     source,
-                    _re.IGNORECASE,
+                    re.IGNORECASE,
                 )
                 if m:
                     desc = html.unescape(m.group(1).strip())
@@ -1243,6 +1836,22 @@ class WebTools:
 # ---------------------------------------------------------------------------
 # LLM
 # ---------------------------------------------------------------------------
+
+def tool_call_arguments_payload(args, provider: str):
+    """P1-9: формат `arguments` в tool_calls-сообщениях по провайдеру.
+
+    OpenAI-совместимые API (lmstudio/openai/vLLM и прочие) ждут `arguments`
+    строкой JSON; Ollama с её нативным /api/chat принимает объект.
+    """
+    if (provider or "").lower() == "ollama":
+        if isinstance(args, dict):
+            return args
+        return {"_raw": str(args)}
+    try:
+        return json.dumps(args, ensure_ascii=False)
+    except Exception:
+        return "{}"
+
 
 class LLMClient:
     def __init__(
@@ -1272,6 +1881,53 @@ class LLMClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    def _build_payload(self, messages: list, tools=None) -> dict:
+        """P1-12: сборка payload под конкретного провайдера.
+
+        Официальная схема Ollama /api/chat принимает температуру и лимит
+        генерации только внутри `options` (temperature, num_predict), а
+        поля tool_choice в ChatRequest нет вовсе; верхнеуровневые
+        temperature/max_tokens для него игнорируются или отвергаются.
+        OpenAI-совместимый путь (lmstudio/openai) использует текущие поля:
+        temperature, max_tokens, tools, tool_choice.
+        """
+        max_tokens = max(int(self.max_tokens or 4096), 512)
+        if self.provider == "ollama":
+            payload = {
+                "model": self.model,
+                "messages": messages,
+                "stream": False,
+                "options": {
+                    "temperature": 0.2,
+                    "num_predict": max_tokens,
+                },
+                # reasoning-модели (Qwen3, DeepSeek-R1) не жгут токены
+                # на thinking; нестандартных полей здесь быть не должно
+                "think": False,
+            }
+            if tools:
+                payload["tools"] = tools
+            return payload
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.2,
+            "stream": False,
+            # берём настройку, а не жёсткие 16384
+            "max_tokens": max_tokens,
+        }
+        # Для reasoning-моделей (Gemma 4, Qwen 3, DeepSeek-R1)
+        # пытаемся отключить/минимизировать thinking
+        if self.provider == "lmstudio":
+            payload["reasoning_effort"] = "none"
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": False,
+            }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        return payload
+
     def chat(
         self,
         system_prompt: str,
@@ -1297,32 +1953,14 @@ class LLMClient:
         if history:
             messages.extend(history)
 
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.2,
-            "stream": False,
-            # берём настройку, а не жёсткие 16384
-            "max_tokens": max(int(self.max_tokens or 4096), 512),
-        }
-
-        # Для reasoning-моделей (Gemma 4, Qwen 3, DeepSeek-R1)
-        # пытаемся отключить/минимизировать thinking
-        if self.provider == "lmstudio":
-            payload["reasoning_effort"] = "none"
-            payload["chat_template_kwargs"] = {
-                "enable_thinking": False,
-            }
-
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        payload = self._build_payload(messages, tools)
 
         if self.provider == "ollama":
             url = f"{self.base_url}/api/chat"
             response = _http_json(
                 url, method="POST", payload=payload,
                 headers=self._headers(), timeout=self.timeout,
+                cancel=cancel, trusted=True,
             )
             msg = response.get("message", {}) or {}
             content = msg.get("content", "") or ""
@@ -1362,6 +2000,7 @@ class LLMClient:
             response = _http_json(
                 url, method="POST", payload=payload,
                 headers=self._headers(), timeout=self.timeout,
+                cancel=cancel, trusted=True,
             )
             choices = response.get("choices", [])
             if not choices:
@@ -1438,6 +2077,140 @@ class LLMClient:
             "Reply with exactly: OK",
         )
         return result.get("content", "")
+
+# ---------------------------------------------------------------------------
+# Мастер первичной настройки (идея 16)
+# ---------------------------------------------------------------------------
+
+TOOLCALL_TEST_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "ping",
+        "description": (
+            "Проверка связи. Вызови этот инструмент с пустыми аргументами."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
+def fetch_model_list(
+    provider: str,
+    base_url: str,
+    api_key: str = "",
+    timeout: int = 15,
+    cancel: Optional[threading.Event] = None,
+) -> list:
+    """Идея 16: список моделей, доступных на эндпоинте.
+
+    ollama: GET /api/tags -> models[].name;
+    openai/lmstudio и прочие OpenAI-совместимые: GET /v1/models -> data[].id,
+    при 404/405 — fallback GET /models. Возвращает список имён (может быть
+    пустым). Бросает HttpError/ValueError при недоступности эндпоинта.
+    """
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("empty base URL")
+    if urllib.parse.urlparse(base).scheme not in ("http", "https"):
+        raise ValueError("only http/https URLs are allowed")
+
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    provider = (provider or "").lower().strip()
+
+    def get_models(url: str) -> list:
+        status, body, _ = _http_request(
+            url, "GET", headers=headers, timeout=timeout,
+            cancel=cancel, trusted=True,
+        )
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+        models: list = []
+        if isinstance(payload, dict):
+            for item in payload.get("models") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    models.append(str(item["name"]))
+                elif isinstance(item, str):
+                    models.append(item)
+            for item in payload.get("data") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    models.append(str(item["id"]))
+                elif isinstance(item, str):
+                    models.append(item)
+        return models
+
+    if provider == "ollama":
+        return get_models(base + "/api/tags")
+
+    # OpenAI-совместимый путь: /v1/models, затем fallback /models
+    last_exc: Optional[Exception] = None
+    for path in ("/v1/models", "/models"):
+        try:
+            return get_models(base + path)
+        except HttpError as exc:
+            last_exc = exc
+            if exc.code in (404, 405) and path != "/models":
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+def test_tool_calling(client: LLMClient) -> dict:
+    """Идея 16: поддерживает ли модель нативный tool-calling.
+
+    Отправляет запрос с одним фиктивным инструментом `ping` и проверяет,
+    вернулся ли tool_calls. Ошибки transport-а не бросает — caller получает
+    их в detail. Возвращает {"ok": bool, "detail": str}.
+    """
+    try:
+        result = client.chat(
+            "You are a connectivity test assistant. Use tools when asked.",
+            "Call the ping tool now with empty arguments.",
+            tools=[TOOLCALL_TEST_TOOL],
+        )
+    except Exception as exc:
+        return {"ok": False, "detail": safe_error(exc)}
+    calls = result.get("tool_calls") or []
+    if calls:
+        return {"ok": True, "detail": f"tool_calls: {len(calls)}"}
+    content = str(result.get("content") or "")[:120]
+    return {"ok": False, "detail": f"no tool_calls; content: {content}"}
+
+
+def wizard_apply_values(
+    base: Optional[dict],
+    provider: str,
+    url: str,
+    model: str,
+    api_key: str,
+    safe_mode: bool,
+    write_tools: bool,
+) -> dict:
+    """Чистая часть мастера (идея 16): собирает новые настройки.
+
+    Отделено от GUI, чтобы логика «Завершить» тестировалась без Qt.
+    Пустые provider/url/model не затирают сохранённые значения;
+    setup_done всегда становится True.
+    """
+    values = dict(base) if base else dict(DEFAULTS)
+    provider = (provider or "").strip().lower()
+    if provider:
+        values["llm_provider"] = provider
+    url = (url or "").strip().rstrip("/")
+    if url:
+        values["llm_url"] = url
+    model = (model or "").strip()
+    if model:
+        values["llm_model"] = model
+    if api_key:
+        values["llm_api_key"] = api_key
+    values["safe_mode"] = bool(safe_mode)
+    values["allow_write_tools"] = bool(write_tools)
+    values["setup_done"] = True
+    return values
 
 # ---------------------------------------------------------------------------
 # Nexus Mods API
@@ -1616,40 +2389,63 @@ class NexusAPI:
         Тело успешного ответа запоминается в _last_body: по нему в логе
         видно, чем сервер ответил на «0 nodes» (пустые узлы против
         отвергнутого фильтра).
+
+        Идея 12 аудита: запрос идёт через общий _http_request — SSRF-
+        проверка адреса, лимит тела ответа (_MAX_BODY_BYTES), единая
+        модель ошибок HttpError. Для 429/503 — одна повторная попытка с
+        учётом Retry-After (потолок 30 с), после чего ошибка отдаётся
+        вызывающему в прежнем контракте (nodes, error_text).
         """
         self._throttle()
-        try:
-            payload = json.dumps(
-                {"query": gql, "variables": variables}
-            ).encode("utf-8")
-            request = urllib.request.Request(
-                "https://api.nexusmods.com/v2/graphql",
-                data=payload,
-                headers=self._gql_headers(),
-                method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=15) as resp:
-                data = json.loads(
-                    resp.read().decode("utf-8", errors="replace")
-                )
-            if "errors" in data:
-                self._last_body = json.dumps(data)[:200]
-                return [], str(data["errors"])[:200]
-            self._last_body = json.dumps(data.get("data"))[:200]
-            nodes = (
-                (data.get("data", {}) or {})
-                .get("mods", {}) or {}
-            ).get("nodes", []) or []
-            return nodes, ""
-        except urllib.error.HTTPError as exc:
-            body = ""
+        payload = json.dumps(
+            {"query": gql, "variables": variables}
+        ).encode("utf-8")
+        headers = self._gql_headers()
+        last_err = ""
+        body = b""
+        for attempt in range(2):
             try:
-                body = exc.read().decode("utf-8", errors="replace")[:150]
-            except Exception:
-                pass
-            return [], f"HTTP {exc.code} {body}"
+                _status, body, _resp_headers = _http_request(
+                    "https://api.nexusmods.com/v2/graphql",
+                    method="POST",
+                    data=payload,
+                    headers=headers,
+                    timeout=15,
+                )
+                break
+            except InterruptedError:
+                raise
+            except HttpError as exc:
+                last_err = f"HTTP {exc.code} {exc.body[:150]}"
+                if exc.code in (429, 503) and attempt == 0:
+                    pause = min(max(exc.retry_after, 2.0), 30.0)
+                    log_error(
+                        f"Nexus GraphQL {exc.code}, retry in {pause:.0f}s"
+                    )
+                    _sleep_cancel(pause, None)
+                    self._throttle()
+                    continue
+                self._last_error = last_err
+                return [], last_err
+            except Exception as exc:
+                last_err = safe_error(exc)
+                self._last_error = last_err
+                return [], last_err
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
         except Exception as exc:
-            return [], safe_error(exc)
+            self._last_body = body[:200].decode("utf-8", errors="replace")
+            self._last_error = f"bad JSON: {safe_error(exc)[:80]}"
+            return [], self._last_error
+        if "errors" in data:
+            self._last_body = json.dumps(data)[:200]
+            return [], str(data["errors"])[:200]
+        self._last_body = json.dumps(data.get("data"))[:200]
+        nodes = (
+            (data.get("data", {}) or {})
+            .get("mods", {}) or {}
+        ).get("nodes", []) or []
+        return nodes, ""
 
     def _search_shapes(self, domain: str, query: str) -> list:
         """Формы фильтра GraphQL по приоритету — каскад на каждый запрос.
@@ -1823,6 +2619,23 @@ def _is_plugin_active(state) -> bool:
         return False
 
 
+def _plugin_light_flag(plugins, name: str):
+    """Light-статус плагина из заголовка, а не из расширения (P2-4).
+
+    MO2 IPluginList.isLightFlagged(name) читает реальный флаг из заголовка
+    плагина: .esp может быть light (ESPFE), а .esl (xwem) — light по формату.
+    Расширение .esl само по себе не является источником истины. Если API нет
+    (старый mobase или заглушка) — откат к расширению .esl.
+
+    Возвращает (is_light: bool, source: str), source — 'header' либо
+    'extension' (фолбэк).
+    """
+    try:
+        return bool(plugins.isLightFlagged(name)), "header"
+    except Exception:
+        return name.lower().endswith(".esl"), "extension"
+
+
 def _is_mod_active(state) -> bool:
     """(state & ModState.active) != 0 (паттерн FNISTool) + int-фолбэк."""
     ms = getattr(mobase, "ModState", None) if mobase is not None else None
@@ -1861,12 +2674,16 @@ class EmbeddedMCPTools:
         description: str,
         schema: dict,
         handler: Callable[[dict], Any],
+        mutating: bool = False,
     ) -> None:
         self._tools[name] = {
             "name": name,
             "description": description,
             "inputSchema": schema,
             "handler": handler,
+            # mutating=True — инструмент меняет профиль/плагины MO2.
+            # Такие вызовы проходят через подтверждение пользователя (P0-1).
+            "mutating": bool(mutating),
         }
 
     def _register_all(self) -> None:
@@ -1957,7 +2774,8 @@ class EmbeddedMCPTools:
         self._register(
             "plugin_order",
             "Current plugin load order (LOOT-style view): active plugins in "
-            "load order with size and ESL flag, plus sanity warnings "
+            "load order with size, extension and light flag (from the plugin "
+            "header, not the extension), plus sanity warnings "
             "(unknown/duplicate orders). Args: include_inactive (list "
             "inactive plugins too, default false).",
             {
@@ -1990,6 +2808,7 @@ class EmbeddedMCPTools:
                 "required": ["name", "enabled"],
             },
             self._set_mod_enabled,
+            mutating=True,
         )
         self._register(
             "set_plugin_enabled",
@@ -2003,6 +2822,7 @@ class EmbeddedMCPTools:
                 "required": ["name", "enabled"],
             },
             self._set_plugin_enabled,
+            mutating=True,
         )
         self._register(
             "set_plugin_load_order",
@@ -2016,6 +2836,7 @@ class EmbeddedMCPTools:
                 "required": ["name", "index"],
             },
             self._set_plugin_load_order,
+            mutating=True,
         )
         self._register(
             "search_mods",
@@ -2035,19 +2856,79 @@ class EmbeddedMCPTools:
         )
 
     def list(self) -> list:
-        return [
-            {
+        out = []
+        for t in self._tools.values():
+            entry = {
                 "name": t["name"],
                 "description": t["description"],
                 "inputSchema": t["inputSchema"],
             }
-            for t in self._tools.values()
-        ]
+            if t.get("mutating"):
+                # MCP annotations: клиент видит, что инструмент деструктивен
+                entry["annotations"] = {
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                }
+            out.append(entry)
+        return out
 
     def call(self, name: str, arguments: dict) -> Any:
         if name not in self._tools:
             raise KeyError(f"Unknown tool: {name}")
-        return self._tools[name]["handler"](arguments or {})
+        tool = self._tools[name]
+        # P0-1: мутация профиля/плагинов только через явное подтверждение
+        # пользователя. Fail-closed: нет диалога/плагина — отказ.
+        if tool.get("mutating"):
+            # Идея 5: безопасный режим — muтирующие вызовы отклоняются
+            # сразу, без диалога подтверждения (fail-closed на уровне
+            # настрой­ок плагина).
+            if self._safe_mode_enabled():
+                log_error(
+                    f"tool '{name}' refused: safe mode forbids profile changes"
+                )
+                raise PermissionError(
+                    f"Tool '{name}' is blocked: safe mode is enabled "
+                    f"(profile changes from LLM are forbidden)"
+                )
+            if not self._confirm_mutating(name, arguments or {}):
+                raise PermissionError(
+                    f"Tool '{name}' was declined by the user "
+                    f"(profile changes require explicit confirmation)"
+                )
+        return tool["handler"](arguments or {})
+
+    def _safe_mode_enabled(self) -> bool:
+        """Идея 5: безопасный режим из настроек диалога плагина."""
+        plugin = self.plugin
+        dialog = getattr(plugin, "dialog", None) if plugin is not None else None
+        settings = getattr(dialog, "settings", None) if dialog is not None else None
+        if not isinstance(settings, dict):
+            return False
+        return bool(settings.get("safe_mode", False))
+
+    def _confirm_mutating(self, name: str, args: dict) -> bool:
+        """Двухшаговое подтверждение мутирующего вызова (P0-1).
+
+        Диалог показывается в GUI-потоке: если call() пришёл из фонового
+        потока (агентный цикл, HTTP-мост), запрос маршалится сигналом
+        confirm_requested и ждёт результата. Любая невозможность
+        подтвердить (нет плагина/диалога, таймаут, ошибка) — отказ.
+        """
+        plugin = self.plugin
+        dialog = getattr(plugin, "dialog", None) if plugin is not None else None
+        confirm = getattr(dialog, "confirm_mutating_tool", None) if dialog is not None else None
+        if confirm is None:
+            log_error(
+                f"mutating tool '{name}' refused: no GUI dialog attached "
+                f"(fail-closed)"
+            )
+            return False
+        try:
+            return bool(confirm(name, args))
+        except Exception as exc:
+            log_error(f"confirm_mutating_tool('{name}'): {safe_error(exc)}")
+            return False
 
     def _web_search(self, args: dict) -> Any:
         query = str(args.get("query", "")).strip()
@@ -2178,19 +3059,36 @@ class EmbeddedMCPTools:
             order.append(name)
         return order
 
-    def _mod_file_paths(self, mod_name: str):
-        """Относительные пути файлов мода; (None, ошибка) при сбое."""
+    def _mod_file_paths(self, mod_name: str, force: bool = False):
+        """Относительные пути файлов мода.
+
+        P1-5: единый 3-элементный контракт — (paths, note, stats). При сбое
+        paths — пустой список (не None), note — текст ошибки, stats — {}.
+        Раньше ошибки возвращали (None, строка) из 2 элементов, и вызывающий
+        код падал на распаковке.
+
+        Идея 13: пер-мод кэш обходов (_mod_walk_cache, TTL _CONFLICTS_TTL) —
+        при пересборке графа заново обходятся только устаревшие моды;
+        force=True обходит кэш.
+        """
         org = self._organizer()
+        cache = getattr(self, "_mod_walk_cache", None)
+        if cache is None:
+            cache = self._mod_walk_cache = {}
+        if not force:
+            ent = cache.get(mod_name)
+            if ent and time.time() - ent[0] < self._CONFLICTS_TTL:
+                return list(ent[1]), ent[2], dict(ent[3])
         try:
             mod = org.getMod(mod_name)
         except Exception as exc:
-            return None, f"getMod: {exc}"
+            return [], f"getMod: {exc}", {}
         if mod is None:
-            return None, "mod not found"
+            return [], "mod not found", {}
         try:
             tree = mod.fileTree()
         except Exception as exc:
-            return None, f"fileTree: {exc}"
+            return [], f"fileTree: {exc}", {}
         # Реальный обход (live-отчёт 2026-12-06) показал две аномалии:
         # один и тот же относительный путь встречается в fileTree мода
         # НЕСКОЛЬКО раз (несколько архивов с одинаковыми файлами), и в
@@ -2296,17 +3194,20 @@ class EmbeddedMCPTools:
         try:
             tree.walk(_cb)
         except Exception as exc:
-            return None, f"walk: {exc}"
-        # Диагностика обхода дублируется в технический лог (mo2_llm.log):
-        # JSON-ответ обрезается при пересылке, лог читаю я напрямую.
+            return [], f"walk: {exc}", stats
+        # Диагностика обхода в техническом лог (mo2_llm.log): штатный проход
+        # пишет только счётчики — полные списки attrs/sample уходят в
+        # ответ debug-режима, а не в лог на каждый обход (идея 13).
         log_info(
             f"conflict walk '{mod_name[:40]}': walked={stats['walked']} "
             f"files={stats['files']} dirs={stats['dirs']} "
-            f"dupes={stats['dupes']} other={stats['other']} "
-            f"attrs={stats['attrs']} files={stats['file_paths']} "
-            f"sample={stats['sample'][:10]}"
+            f"dupes={stats['dupes']} other={stats['other']}"
         )
-        return paths, ("truncated" if stop[0] else ""), stats
+        note = "truncated" if stop[0] else ""
+        # Идея 13: успешные обходы кэшируются (ошибки уходят ранним return
+        # и не кэшируются — на следующем проходе повторятся).
+        cache[mod_name] = (time.time(), paths, note, stats)
+        return paths, note, stats
 
     def _conflict_graph(self, force: bool = False):
         """(graph, order, truncated). Кэш на _CONFLICTS_TTL секунд."""
@@ -2328,8 +3229,11 @@ class EmbeddedMCPTools:
             if time.time() - t0 > self._CONFLICTS_BUDGET_SEC:
                 truncated = True
                 break
-            paths, note, stats = self._mod_file_paths(name)
-            if paths is None:
+            paths, note, stats = self._mod_file_paths(name, force=force)
+            if not paths and note and note != "truncated":
+                # P1-5: mod пропущен (getMod/fileTree/walk сбой) — раньше
+                # распаковка (None, строка) роняла весь скан графа
+                log_error(f"conflict scan: skipped {name!r}: {note}")
                 continue
             if note == "truncated":
                 truncated = True
@@ -2545,8 +3449,13 @@ class EmbeddedMCPTools:
                 "name": name,
                 "load_order": order,
                 "size": size,
-                "esl": name.lower().endswith(".esl"),
+                # P2-4: расширение и light-статус — разные поля. Light берётся
+                # из заголовка плагина (isLightFlagged), .esp может быть light.
+                "extension": os.path.splitext(name)[1].lower(),
             }
+            is_light, light_src = _plugin_light_flag(plugins, name)
+            item["is_light"] = is_light
+            item["light_source"] = light_src
             try:
                 enabled = _is_plugin_active(plugins.state(name))
             except Exception:
@@ -2568,7 +3477,7 @@ class EmbeddedMCPTools:
             "available": True,
             "active_count": len(active),
             "inactive_count": len(inactive),
-            "esl_count": sum(1 for i in active if i["esl"]),
+            "light_count": sum(1 for i in active if i["is_light"]),
             "order": active,
             "warnings": warnings,
             "note": "load order includes inactive plugins interleaved; "
@@ -2580,7 +3489,7 @@ class EmbeddedMCPTools:
             )
         log_info(
             f"plugin order: active={len(active)} inactive={len(inactive)} "
-            f"esl={result['esl_count']} warnings={len(warnings)}"
+            f"light={result['light_count']} warnings={len(warnings)}"
         )
         return result
 
@@ -3033,7 +3942,10 @@ class MCPClient:
         method: str,
         params: Optional[dict] = None,
         timeout: int = 20,
+        cancel: Optional[threading.Event] = None,
     ) -> Any:
+        # P1-7: отмена до открытия запроса и на каждой итерации ожидания.
+        _check_cancel(cancel)
         if self.is_embedded(name):
             if self.embedded_server is None:
                 raise RuntimeError(
@@ -3041,12 +3953,17 @@ class MCPClient:
                 "Встроенный MCP-сервер не подключён"
             )
             with self.lock:
-                response = self.embedded_server.handle({
-                    "jsonrpc": "2.0",
-                    "id": self._next_request_id(),
-                    "method": method,
-                    "params": params or {},
-                })
+                request_id = self._next_request_id()
+            # P1-8: не держим глобальный лок во время исполнения встроенного
+            # инструмента — handle() может маршалиться в GUI-поток
+            # (диспетчер) и занимать время; остальные запросы и уведомления
+            # не должны вставать в очередь за ним.
+            response = self.embedded_server.handle({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params or {},
+            })
             if response is None:
                 return None
             if "error" in response:
@@ -3081,42 +3998,49 @@ class MCPClient:
                     f"MCP server closed stdin / MCP-сервер закрыл stdin: "
                     f"{safe_error(exc)}"
                 ) from exc
+        # P1-8: ждём ответ БЕЗ глобального лока — конкурентные запросы к
+        # другим серверам и уведомления не встают в очередь за этим вызовом.
+        while True:
+            _check_cancel(cancel)
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"MCP request timeout / таймаут MCP-запроса: {method}"
+                )
+            try:
+                # P1-7: короткий интервал — отмена срабатывает < 1 с,
+                # а не через 5 с ожидания ответа сервера
+                response = lines.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if response is None:
+                stderr = server.stderr_buf[:300]
+                raise RuntimeError(
+                    f"MCP server exited / MCP-сервер завершил работу"
+                    f"{(': ' + stderr if stderr else '')}"
+                )
+            if response.get("id") != request_id:
+                continue
+            if "error" in response:
+                raise RuntimeError(str(response["error"]))
+            return response.get("result")
 
-            while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"MCP request timeout / таймаут MCP-запроса: {method}"
-                    )
-                try:
-                    response = lines.get(timeout=min(remaining, 5.0))
-                except queue.Empty:
-                    continue
-                if response is None:
-                    stderr = server.stderr_buf[:300]
-                    raise RuntimeError(
-                        f"MCP server exited / MCP-сервер завершил работу"
-                        f"{(': ' + stderr if stderr else '')}"
-                    )
-                if response.get("id") != request_id:
-                    continue
-                if "error" in response:
-                    raise RuntimeError(str(response["error"]))
-                return response.get("result")
-
-    def tools_list(self, name: str) -> Any:
-        return self.request(name, "tools/list")
+    def tools_list(self, name: str,
+                   cancel: Optional[threading.Event] = None) -> Any:
+        return self.request(name, "tools/list", cancel=cancel)
 
     def tools_call(
         self,
         name: str,
         tool_name: str,
         arguments: dict,
+        cancel: Optional[threading.Event] = None,
     ) -> Any:
         return self.request(
             name,
             "tools/call",
             {"name": tool_name, "arguments": arguments},
+            cancel=cancel,
         )
 
 # ---------------------------------------------------------------------------
@@ -3295,6 +4219,19 @@ TEXT = {
         "nexus_test": "Проверить Nexus API",
         "close": "Закрыть",
         "cancel": "Отмена",
+        "autoselect_confirm_title": "Применить ответ модели?",
+        "autoselect_confirm_text": (
+            "Модель предложила победителей — это рекомендация. "
+            "Изменения будут применены только после подтверждения:"
+        ),
+        "autoselect_yes": "Применить изменения",
+        "autoselect_no": "Оставить как есть",
+        "log_changes_preview_title": (
+            "Предлагаемые изменения (текущий → предлагаемый):"
+        ),
+        "log_autoselect_canceled": (
+            "Автовыбор отменён пользователем — дерево не изменено."
+        ),
         "language": "Язык",
         "provider": "Провайдер",
         "url": "Base URL",
@@ -3332,6 +4269,19 @@ TEXT = {
         "nexus_test": "Test Nexus API",
         "close": "Close",
         "cancel": "Cancel",
+        "autoselect_confirm_title": "Apply model answer?",
+        "autoselect_confirm_text": (
+            "The model suggested winners — this is a recommendation. "
+            "Changes are applied only after your confirmation:"
+        ),
+        "autoselect_yes": "Apply changes",
+        "autoselect_no": "Keep as is",
+        "log_changes_preview_title": (
+            "Proposed changes (current → proposed):"
+        ),
+        "log_autoselect_canceled": (
+            "Auto-selection canceled by user — tree unchanged."
+        ),
         "language": "Language",
         "provider": "Provider",
         "url": "Base URL",
@@ -3386,6 +4336,7 @@ TEXT_EXTRA = {
         "log_known_desc": "  Встроенное описание (официальный мастер): {n}",
         "log_desc_search_skipped": "  Поиск описаний (Nexus/Web) не выполнялся: описания уже закрыты кэшем/встроенными.",
         "log_autoselect_no_desc": "Описаний выбранных плагинов нет — автовыбор невозможен: GraphQL-поиск не дал кандидатов, DDG за капчей, кэш описаний пуст. Проверьте ключ Nexus API.",
+        "log_autoselect_names_only": "Описаний нет — LLM выбирает по именам плагинов; надёжность ниже, чем при наличии описаний.",
         "log_no_lines_hint": "Подсказка: если описания не получены, LLM обязан отказаться (правило 3 промпта); проверьте каскад описаний выше.",
         "log_gate_failopen": "  Gate категорий отфильтровал все группы при наличии конфликтов ({n}) — отправляем все (согласованность с деревом).",
         "log_desc_summary": "  Источники описаний: кэш {cache}, встроенные {known}, Nexus {nexus}, Web {web}, без описания {missing}.",
@@ -3406,6 +4357,7 @@ TEXT_EXTRA = {
         "err_generate_first": "Сначала нажмите «⚙️ Сгенерировать патч»",
         "err_no_policy": "Не выбрана ни одна политика",
         "err_deps_missing": "Не все зависимости найдены",
+        "err_deps_cycle": "Циклы зависимостей — генерация остановлена",
         "err_worker_busy": "Операция уже выполняется",
         "err_bad_json": "Некорректный JSON аргументов: {err}",
         "prompt_saved": "Системный промпт сохранён",
@@ -3431,6 +4383,7 @@ TEXT_EXTRA = {
         "probe_plugin_line": "  {plugin}: {n} категорий ({sigs})",
         "probe_analyzed": "✓ Профиль проанализирован: {ts}\nУникальных конфликтных пар: {pairs}",
         "probe_stale": "⚠ Кэш анализа устарел: список плагинов изменился — обновите анализ (⟳).",
+        "err_probe_stale": "Анализ конфликтов отсутствует или устарел. Сначала выполните анализ (⟳), затем повторите выбор.",
         "report_missing": "Отчёт ещё не создан. Нажмите «🔍 Обновить анализ».",
         "log_patch_header": "=== Запуск xEdit ===",
         "log_patch_script": "Скрипт: {path}",
@@ -3454,6 +4407,7 @@ TEXT_EXTRA = {
         "log_mo2_paths_error": "Не удалось определить пути MO2: {err}",
         "log_mod_dir_error": "Не удалось создать папку мода: {err}",
         "log_preview_header": "=== Сгенерированный Pascal-скрипт (превью) ===",
+        "log_preview_target": "Итоговый файл: {name} ({esl})",
         "log_deps_issues": "Проблемы зависимостей:",
         "log_load_errors": "Ошибки загрузки:",
         "no_desc": "(без описания)",
@@ -3498,6 +4452,8 @@ TEXT_EXTRA = {
         "log_result_chars": "     ✓ итог: {n} символов",
         "log_not_in_cache": "     Нет в кэше — иду в Nexus API (GraphQL → веб).",
         "log_nexus_search_miss": "     В поиске не найден — запрос к API пропущен.",
+        "log_miss_cached": "     Поиск уже отмечен как пустой — пропускаю (кэш промахов, 24 ч).",
+        "log_miss_recorded": "     Промах записан в кэш (повторный поиск отложится на 24 ч).",
         "log_nexus_gql": "  [Nexus] GraphQL-поиск «{q}»: {n} результатов",
         "log_nexus_gql_hit": "  [Nexus] Кандидат #{id}: {name}",
         "log_nexus_gql_miss": "  [Nexus] В GraphQL не найдено — запасной путь: веб-поиск",
@@ -3607,6 +4563,40 @@ TEXT_EXTRA = {
         "rules_of_policy": "Правила выбранной политики:",
         "auto_tools": "Авто-инструменты",
         "tip_auto_tools": "LLM сама вызывает MCP-инструменты (моды, плагины, веб).",
+        "allow_write_tools": "Разрешить изменения профиля",
+        "tip_allow_write_tools": "Открывает LLM инструменты изменения профиля и плагинов (включить/выключить, порядок загрузки). Каждое такое изменение по-прежнему требует вашего явного подтверждения.",
+        # --- мастер первичной настройки (идея 16) ---
+        "wizard_title": "Первый запуск",
+        "wizard_open": "Мастер настройки",
+        "tip_wizard_open": "Открыть мастер первичной настройки: проверка соединения, тест tool-calling, режим работы и объяснение приватности.",
+        "wizard_provider_hint": "Шаг 1 из 4. Провайдер и адрес эндпоинта. По умолчанию — локальный Ollama; LM Studio и OpenAI-совместимые API поддерживаются тоже.",
+        "wizard_check_hint": "Шаг 2 из 4. Проверьте, что модель доступна и понимает вызовы инструментов.",
+        "wizard_check_conn": "Проверить соединение",
+        "wizard_toolcall_test": "Тест tool-calling",
+        "wizard_checking": "Проверяю…",
+        "wizard_not_checked": "Не проверялось",
+        "wizard_no_url": "Адрес не указан",
+        "wizard_conn_ok": "Соединение есть, моделей найдено: {count}. Выберите модель из списка или оставьте текущую.",
+        "wizard_conn_ok_empty": "Соединение есть, но список моделей пуст — укажите модель вручную.",
+        "wizard_conn_fail": "Соединение не удалось: {err}",
+        "wizard_toolcall_ok": "Tool-calling поддерживается: модель вызвала тестовый инструмент.",
+        "wizard_toolcall_fail": "Tool-calling не сработал: {detail}. Плагин будет просить модель отвечать текстом.",
+        "wizard_mode_hint": "Шаг 3 из 4. Режим работы с профилем.",
+        "wizard_safe_label": "Безопасный режим (только чтение)",
+        "wizard_write_label": "Разрешить изменения профиля и плагинов",
+        "wizard_privacy_hint": "Шаг 4 из 4. Приватность и завершение.",
+        "wizard_privacy_text": "Ключи API хранятся в настройках плагина MO2 в открытом виде и отправляются только на указанный вами адрес (заголовок Authorization). Промпты и метаданные модов/плагинов передаются выбранному LLM-провайдеру (Ollama, LM Studio, OpenAI-совместимый API). При заданном Nexus API-ключе запросы поиска модов уходят в Nexus Mods API. Встроенный MCP-сервер слушает только localhost.",
+        "wizard_finish": "Сохранить и закрыть",
+        "wizard_back": "Назад",
+        "wizard_next": "Далее",
+        "wizard_saved": "Настройки сохранены.",
+        "safe_mode": "Безопасный режим",
+        "tip_safe_mode": "LLM не сможет изменять профиль и плагины: все muтирующие инструменты отклоняются ещё до диалога подтверждения. Подходит для анализа и объяснений.",
+        "confirm_write_title": "Подтверждение изменения",
+        "confirm_write_body": "Инструмент «{tool}» хочет изменить профиль:\n{args}\n\nРазрешить выполнение?",
+        "agent_write_tools_hidden": "ℹ {n} инструментов изменения профиля скрыты (галочка выключена; каждое изменение требует подтверждения)",
+        "agent_budget_trimmed": "ℹ Контекст обрезан: удалено устаревших tool-сообщений: {n} (~{est} токенов после обрезки)",
+        "audit_write": "АУДИТ записи: {tool}({args}) — {result}",
         "quick_probe": "🔍 Конфликты",
         "tip_quick_probe": "Собрать conflicts и промпт для LLM.",
         "quick_nexus": "🔎 Nexus-описания",
@@ -3750,6 +4740,7 @@ TEXT_EXTRA = {
         "log_known_desc": "  Built-in description (official master): {n}",
         "log_desc_search_skipped": "  Description search (Nexus/Web) not performed: descriptions already covered by cache/built-in.",
         "log_autoselect_no_desc": "No description of the selected plugins — auto-selection impossible: GraphQL search returned no candidates, DDG is behind a captcha, description cache empty. Check the Nexus API key.",
+        "log_autoselect_names_only": "No descriptions — the LLM selects by plugin names; lower reliability than with descriptions.",
         "log_no_lines_hint": "Hint: if descriptions were not obtained, the LLM must refuse (prompt rule 3); check the description cascade above.",
         "log_gate_failopen": "  Category gate filtered all groups despite conflicts ({n}) — sending all (consistency with the tree).",
         "log_desc_summary": "  Description sources: cache {cache}, builtin {known}, Nexus {nexus}, Web {web}, missing {missing}.",
@@ -3770,6 +4761,7 @@ TEXT_EXTRA = {
         "err_generate_first": "Press «⚙️ Generate patch» first",
         "err_no_policy": "No policy selected",
         "err_deps_missing": "Some dependencies were not found",
+        "err_deps_cycle": "Dependency cycles — generation stopped",
         "err_worker_busy": "An operation is already running",
         "err_bad_json": "Invalid JSON arguments: {err}",
         "prompt_saved": "System prompt saved",
@@ -3795,6 +4787,7 @@ TEXT_EXTRA = {
         "probe_plugin_line": "  {plugin}: {n} categories ({sigs})",
         "probe_analyzed": "✓ Profile analyzed: {ts}\nUnique conflict pairs: {pairs}",
         "probe_stale": "⚠ Analysis cache is stale: the plugin list changed — refresh analysis (⟳).",
+        "err_probe_stale": "Conflict analysis is missing or stale. Run analysis (⟳) first, then retry the selection.",
         "report_missing": "The report is not created yet. Press «🔍 Refresh analysis».",
         "log_patch_header": "=== Running xEdit ===",
         "log_patch_script": "Script: {path}",
@@ -3818,6 +4811,7 @@ TEXT_EXTRA = {
         "log_mo2_paths_error": "Failed to resolve MO2 paths: {err}",
         "log_mod_dir_error": "Failed to create the mod folder: {err}",
         "log_preview_header": "=== Generated Pascal script (preview) ===",
+        "log_preview_target": "Final file: {name} ({esl})",
         "log_deps_issues": "Dependency problems:",
         "log_load_errors": "Load errors:",
         "no_desc": "(no description)",
@@ -3862,6 +4856,8 @@ TEXT_EXTRA = {
         "log_result_chars": "     ✓ result: {n} characters",
         "log_not_in_cache": "     Not in cache — querying Nexus API (GraphQL, then web).",
         "log_nexus_search_miss": "     Not found in web search — API lookup skipped.",
+        "log_miss_cached": "     Lookup already recorded as empty — skipped (miss cache, 24 h).",
+        "log_miss_recorded": "     Miss recorded in cache (retry deferred by 24 h).",
         "log_nexus_gql": "  [Nexus] GraphQL search \"{q}\": {n} hits",
         "log_nexus_gql_hit": "  [Nexus] Candidate #{id}: {name}",
         "log_nexus_gql_miss": "  [Nexus] No GraphQL hits — fallback: web search",
@@ -3971,6 +4967,40 @@ TEXT_EXTRA = {
         "rules_of_policy": "Rules of the selected policy:",
         "auto_tools": "Auto tools",
         "tip_auto_tools": "The LLM calls MCP tools itself (mods, plugins, web).",
+        "allow_write_tools": "Allow profile changes",
+        "tip_allow_write_tools": "Exposes profile/plugin mutation tools to the LLM (enable/disable, load order). Every such change still requires your explicit confirmation.",
+        # --- first-run setup wizard (idea 16) ---
+        "wizard_title": "First Run",
+        "wizard_open": "Setup Wizard",
+        "tip_wizard_open": "Open the first-run setup wizard: connection check, tool-calling test, work mode, and privacy explanation.",
+        "wizard_provider_hint": "Step 1 of 4. Provider and endpoint URL. Local Ollama by default; LM Studio and OpenAI-compatible APIs are supported too.",
+        "wizard_check_hint": "Step 2 of 4. Verify the model is reachable and understands tool calls.",
+        "wizard_check_conn": "Check connection",
+        "wizard_toolcall_test": "Test tool-calling",
+        "wizard_checking": "Checking…",
+        "wizard_not_checked": "Not checked",
+        "wizard_no_url": "No URL specified",
+        "wizard_conn_ok": "Connection OK, models found: {count}. Pick a model from the list or keep the current one.",
+        "wizard_conn_ok_empty": "Connection OK, but the model list is empty — enter the model name manually.",
+        "wizard_conn_fail": "Connection failed: {err}",
+        "wizard_toolcall_ok": "Tool-calling is supported: the model called the test tool.",
+        "wizard_toolcall_fail": "Tool-calling did not work: {detail}. The plugin will ask the model to answer in text.",
+        "wizard_mode_hint": "Step 3 of 4. Profile work mode.",
+        "wizard_safe_label": "Safe mode (read-only)",
+        "wizard_write_label": "Allow profile and plugin changes",
+        "wizard_privacy_hint": "Step 4 of 4. Privacy and finish.",
+        "wizard_privacy_text": "API keys are stored in plain text in the MO2 plugin settings and are sent only to the URL you specify (Authorization header). Prompts and mod/plugin metadata are sent to the selected LLM provider (Ollama, LM Studio, OpenAI-compatible API). If a Nexus API key is set, mod search queries go to the Nexus Mods API. The embedded MCP server listens on localhost only.",
+        "wizard_finish": "Save and close",
+        "wizard_back": "Back",
+        "wizard_next": "Next",
+        "wizard_saved": "Settings saved.",
+        "safe_mode": "Safe mode",
+        "tip_safe_mode": "The LLM cannot change the profile or plugins: all mutating tools are refused before any confirmation dialog. Suitable for analysis and explanations.",
+        "confirm_write_title": "Confirm change",
+        "confirm_write_body": "Tool \"{tool}\" wants to change the profile:\n{args}\n\nAllow it to run?",
+        "agent_write_tools_hidden": "ℹ {n} profile-change tools hidden (checkbox off; every change requires confirmation)",
+        "agent_budget_trimmed": "ℹ Context trimmed: {n} stale tool messages dropped (~{est} tokens after trim)",
+        "audit_write": "WRITE AUDIT: {tool}({args}) — {result}",
         "quick_probe": "🔍 Conflicts",
         "tip_quick_probe": "Collect conflicts and build a prompt for the LLM.",
         "quick_nexus": "🔎 Nexus descriptions",
@@ -4307,13 +5337,109 @@ def group_name(group: str, lang: str = "ru") -> str:
 POLICY_SCHEMA_VERSION = "mo2-llm-policy/1.0"
 
 def safe_patch_file_name(patch_name: str, make_esl: bool = False) -> str:
-    """Имя файла патча после санитизации — то же, что пишет скрипт."""
+    """Имя файла патча после санитизации — то же, что пишет скрипт.
+
+    P1-13: суффикс выводится только из make_esl, а не из расширения ввода:
+    «Test.esp» + make_esl=True нормализуется в «Test.esl». Обратный случай
+    («Test.esl» при выключенной галочке) тоже нормализуем: флаг «Создать как
+    ESL» — единственный источник истины для SetIsESL, иначе имя файла и
+    light-флаг патча противоречили бы друг другу.
+    """
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(patch_name)).strip("._")
+    if name.lower().endswith((".esp", ".esm", ".esl")):
+        name = name[:-4]
     if not name:
         name = "LLM_AutoPatch"
-    if name.lower().endswith((".esp", ".esm", ".esl")):
-        return name
     return name + (".esl" if make_esl else ".esp")
+
+
+def safe_mod_folder_name(raw: str) -> str:
+    """P1-10: безопасное имя папки мода из произвольного текста.
+
+    Сырой ввод поля «имя патча» больше не склеивается с путём: допустимы
+    только [A-Za-z0-9 _.()-], пробелы сворачиваются, ведущие/хвостовые
+    точки и пробелы срезаются (иначе «..» уводит путь за пределы mods).
+    """
+    name = re.sub(r"[^A-Za-z0-9 _.()\-]", "_", str(raw or "").strip())
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if not name:
+        name = "LLM_Patch"
+    return name[:80]
+
+
+def file_sha256(path) -> str:
+    """SHA-256 файла для манифеста; '' если файл не читается."""
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except Exception:
+        return ""
+    return h.hexdigest()
+
+
+class PatchManifest:
+    """P1-10: манифест файлов патчей, созданных плагином.
+
+    Плагином могут удаляться/перемещаться только файлы из манифеста.
+    Запись: JSON рядом с плагином (тот же паттерн, что probe_cache.json);
+    ключ — нормализованный путь, значение — размер/mtime/SHA-256/время.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.entries: dict = {}
+        self.load()
+
+    @staticmethod
+    def _key(p) -> str:
+        try:
+            return str(Path(p).resolve()).lower()
+        except Exception:
+            return str(p).lower()
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            self.entries = {}
+            return
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            self.entries = data["files"]
+
+    def save(self) -> None:
+        try:
+            self.path.write_text(
+                json.dumps({"version": 1, "files": self.entries},
+                           ensure_ascii=False, indent=1),
+                encoding="utf-8")
+        except Exception as exc:
+            log_error(f"patch manifest save failed: {safe_error(exc)}")
+
+    def record(self, p, sha256: str = "") -> None:
+        key = self._key(p)
+        st = None
+        try:
+            st = Path(p).stat()
+        except Exception:
+            pass
+        self.entries[key] = {
+            "name": Path(p).name,
+            "size": st.st_size if st else -1,
+            "mtime": st.st_mtime if st else 0.0,
+            "sha256": sha256 or file_sha256(p),
+            "recorded_at": time.time(),
+        }
+        self.save()
+
+    def is_ours(self, p) -> bool:
+        return self._key(p) in self.entries
+
+    def remove(self, p) -> None:
+        if self.entries.pop(self._key(p), None) is not None:
+            self.save()
 
 SKYRIM_AE_SIGNATURES = [
     "WEAP", "AMMO", "ARMO", "BOOK", "INGR", "ALCH", "SCRL", "SLGM",
@@ -4581,9 +5707,32 @@ class PolicyLoader:
                 }))
                 continue
             op = str(item.get("operation", "forward")).strip().lower()
+            # P0-2: delete отклоняется на валидации. SetIsDeleted(winner)
+            # выполнялся вне gPatch и менял исходные плагины (включая
+            # мастеры под -AllowMasterFilesEdit), а пустой патч выглядел
+            # для вызывающей стороны успехом. Безопасной семантики пока нет.
+            if op == "delete":
+                skipped += 1
+                self.errors.append(("policy_rule_skipped", {
+                    "name": path.name, "idx": idx,
+                    "reason": ("operation 'delete' is not supported: it would "
+                               "modify source plugins outside the patch"),
+                }))
+                continue
+            # P1-3: forward_fields — пофайловое копирование не реализовано;
+            # молчаливое копирование всей записи запрещено (audit P1-3).
+            if op == "forward_fields":
+                skipped += 1
+                self.errors.append(("policy_rule_skipped", {
+                    "name": path.name, "idx": idx,
+                    "reason": ("operation 'forward_fields' is not supported "
+                               "yet: per-field copy is not implemented, and "
+                               "whole-record copy would change more data "
+                               "than expected"),
+                }))
+                continue
             # один набор операций совпадает с тем, что компилирует compile()
-            if op not in ("pick_from", "forward", "forward_fields",
-                          "winner", "delete"):
+            if op not in ("pick_from", "forward", "winner"):
                 skipped += 1
                 self.errors.append(("policy_rule_skipped", {
                     "name": path.name, "idx": idx,
@@ -4667,21 +5816,41 @@ class PolicyCompiler:
     """Compiles a list of Policy objects into a Pascal xEdit script."""
 
     @staticmethod
-    def compile(policies: list, patch_name: str = "LLM_PolicyPatch") -> str:
+    def compile(policies: list, patch_name: str = "LLM_PolicyPatch",
+                make_esl: bool = False) -> str:
         if not policies:
             raise ValueError("No policies to compile / Нет политик для компиляции")
 
-        safe_patch = safe_patch_file_name(patch_name)
-        # Гарантируем расширение .esp у выходного файла
-        if not safe_patch.lower().endswith((".esp", ".esl")):
-            safe_patch += ".esp"
+        # P0-2: защитный уровень — даже если правило прошло мимо валидатора
+        # (например, загружено напрямую), delete не компилируется:
+        # SetIsDeleted менял бы исходные плагины вне gPatch.
+        # P1-3: forward_fields — пофайловое копирование не реализовано,
+        # молчаливое копирование всей записи запрещено (audit P1-3).
+        for policy in policies:
+            for rule in policy.rules:
+                if rule.operation == "delete":
+                    raise ValueError(
+                        "operation 'delete' is not supported: it would modify "
+                        "source plugins outside the patch (audit P0-2)"
+                    )
+                if rule.operation == "forward_fields":
+                    raise ValueError(
+                        "operation 'forward_fields' is not supported yet: "
+                        "per-field copy is not implemented, and whole-record "
+                        "copy would change more data than expected "
+                        "(audit P1-3)"
+                    )
+
+        safe_patch = safe_patch_file_name(patch_name, make_esl=make_esl)
 
         # Собираем все правила
         all_rules: list = []
         for policy in policies:
             for rule in policy.rules:
                 all_rules.append((policy, rule))
-        all_rules.sort(key=lambda x: -x[1].priority)
+        # P1-3: детерминированный tie-break при равном приоритете
+        all_rules.sort(key=lambda x: (-x[1].priority,
+                                      str(x[0].id), str(x[1].id)))
 
         # Какие плагины могут быть источниками
         source_plugins: set = set()
@@ -4723,20 +5892,20 @@ class PolicyCompiler:
 
         lines.append("var")
         lines.append("  gCopied: integer;")
-        lines.append("  gDeleted: integer;")
         lines.append("")
         lines.append("function Initialize: integer;")
         lines.append("begin")
         lines.append("  Result := 0;")
         lines.append("  gCopied := 0;")
-        lines.append("  gDeleted := 0;")
         lines.append(f"  gPatch := AddNewFileName('{safe_patch}');")
         lines.append("  if not Assigned(gPatch) then begin")
         lines.append("    AddMessage('Failed to create patch file');")
         lines.append("    Result := 1;")
         lines.append("    Exit;")
         lines.append("  end;")
-        if safe_patch.lower().endswith(".esl"):
+        # P1-13: флаг ESL выводится из make_esl, а не из суффикса safe_patch —
+        # иначе имя файла и light-флаг могли противоречить друг другу
+        if make_esl:
             # probeAB: a file created with the .esl name does not get the light
             # flag on its own (auto flag=0); SetIsESL(file, True) sets it (-1).
             lines.append("  try")
@@ -4799,68 +5968,87 @@ class PolicyCompiler:
         lines.append("  if SameText(GetFileName(winner), GetFileName(e)) then Exit;")
         lines.append("")
 
-        # Генерируем блоки правил
+        # P1-3: ровно одно правило на запись. Правила с одинаковой сигнатурой
+        # образуют if/else if цепочку в порядке приоритета (tie-break —
+        # детерминированный, см. сортировку выше). Побеждает первое
+        # применимое правило — то, которое может подействовать; промах
+        # всей цепочки логируется. forward_fields отсекается валидатором
+        # и guard'ом compile(), до генератора не доходит.
+        def q(s) -> str:
+            return str(s).replace("'", "''")
+
+        sig_groups: dict = {}
         for policy, rule in all_rules:
-            lines.append(f"  // === [{policy.id}] {rule.id} ===")
-            lines.append(f"  if sig = '{rule.signature}' then begin")
+            sig_groups.setdefault(rule.signature, []).append((policy, rule))
 
-            if rule.operation == "pick_from":
-                sp_list = rule.match.get("source_plugin") or []
-                if sp_list:
-                    sp = sp_list[0].replace("'", "''")
-                    lines.append(f"    fname := '{sp}';")
-                    lines.append("    src := GetOverrideInFile(e, fname);")
-                    lines.append("    if Assigned(src) then begin")
-                    lines.append("      AddRequiredElementMasters(src, gPatch, False);")
-                    emit_guarded_copy("src", "      ")
-                    lines.append("    end;")
-            elif rule.operation == "forward_fields":
-                # по-field копирование в Pascal-скриптах не реализовано —
-                # копируем запись целиком из указанного плагина
-                sp_list = (rule.match.get("source_plugin")
-                           or rule.match.get("winner_plugin") or [])
-                if sp_list:
-                    sp = sp_list[0].replace("'", "''")
-                    lines.append(f"    fname := '{sp}';")
-                    lines.append("    src := GetOverrideInFile(e, fname);")
-                    lines.append("    if Assigned(src) then begin")
-                    lines.append("      AddRequiredElementMasters(src, gPatch, False);")
-                    emit_guarded_copy("src", "      ", label="Copied (whole record)")
-                    lines.append("    end;")
-            elif rule.operation == "forward":
-                sp_list = rule.match.get("winner_plugin") or []
-                cond = "True"
-                if sp_list:
-                    parts = [
-                        f"SameText(GetFileName(winner), '{p.replace(chr(39), chr(39) * 2)}')"
-                        for p in sp_list
-                    ]
-                    cond = "(" + " or ".join(parts) + ")"
-                lines.append(f"    if {cond} then begin")
-                lines.append("      AddRequiredElementMasters(winner, gPatch, False);")
-                emit_guarded_copy("winner", "      ")
-                lines.append("    end;")
-            elif rule.operation == "winner":
-                lines.append("    AddRequiredElementMasters(winner, gPatch, False);")
-                emit_guarded_copy("winner", "    ")
-            elif rule.operation == "delete":
-                # probeAD/reportAD: wbCopyElementToFile does NOT preserve the
-                # original FormID (the copy is re-indexed into the patch), so a
-                # "copy + SetIsDeleted" record in the patch cannot delete the
-                # source record. xEdit's own Remove semantics apply instead:
-                # mark the winning override deleted in its owning plugin.
-                # Note: a base record in a lower plugin still resolves the
-                # record; full removal needs every instance deleted (manual).
-                lines.append("    try")
-                lines.append("      SetIsDeleted(winner, True);")
-                lines.append("      gDeleted := gDeleted + 1;")
-                lines.append("      AddMessage('Deleted ' + sig + ' ' + "
-                             "IntToHex(FormID(e), 8) + ' in ' + GetFileName(winner));")
-                lines.append("    except")
-                lines.append("      AddMessage('SKIP delete (error): ' + sig + ' ' + "
-                             "IntToHex(FormID(e), 8));")
-                lines.append("    end;")
-
+        for sig_name in sorted(sig_groups):
+            group = sig_groups[sig_name]
+            lines.append(f"  // === {sig_name}: {len(group)} rule(s), "
+                         f"first applicable wins ===")
+            lines.append(f"  if sig = '{sig_name}' then begin")
+            for pos, (policy, rule) in enumerate(group):
+                kw = "if" if pos == 0 else "else if"
+                lines.append(f"    // [{policy.id}] {rule.id} "
+                             f"(priority {rule.priority})")
+                bi = "      "
+                if rule.operation == "pick_from":
+                    sp_list = [str(s).strip()
+                               for s in (rule.match.get("source_plugin") or [])
+                               if str(s).strip()]
+                    if not sp_list:
+                        # валидатор такое не пропустит; защита на уровне кода
+                        lines.append(f"    {kw} False then begin")
+                        lines.append(f"{bi}AddMessage('SKIP (no source_plugin)');")
+                        lines.append("    end")
+                        continue
+                    conds = " or ".join(
+                        f"Assigned(GetOverrideInFile(e, '{q(s)}'))"
+                        for s in sp_list)
+                    lines.append(f"    {kw} {conds} then begin")
+                    lines.append(f"{bi}fname := '{q(sp_list[0])}';")
+                    lines.append(f"{bi}src := GetOverrideInFile(e, fname);")
+                    # P1-3: перебор всех source_plugin как fallback
+                    for s in sp_list[1:]:
+                        lines.append(f"{bi}if not Assigned(src) then begin")
+                        lines.append(f"{bi}  src := "
+                                     f"GetOverrideInFile(e, '{q(s)}');")
+                        lines.append(f"{bi}  if Assigned(src) then "
+                                     f"fname := '{q(s)}';")
+                        lines.append(f"{bi}end;")
+                    lines.append(f"{bi}if Assigned(src) then begin")
+                    lines.append(f"{bi}  AddRequiredElementMasters(src, gPatch, False);")
+                    emit_guarded_copy("src", bi + "  ")
+                    lines.append(f"{bi}end;")
+                    lines.append("    end")
+                elif rule.operation == "forward":
+                    sp_list = [str(p).strip()
+                               for p in (rule.match.get("winner_plugin") or [])
+                               if str(p).strip()]
+                    if sp_list:
+                        parts = [
+                            f"SameText(GetFileName(winner), '{q(p)}')"
+                            for p in sp_list
+                        ]
+                        cond = "(" + " or ".join(parts) + ")"
+                    else:
+                        cond = "True"
+                    lines.append(f"    {kw} {cond} then begin")
+                    lines.append(f"{bi}AddRequiredElementMasters(winner, gPatch, False);")
+                    emit_guarded_copy("winner", bi)
+                    lines.append("    end")
+                elif rule.operation == "winner":
+                    lines.append(f"    {kw} True then begin")
+                    lines.append(f"{bi}AddRequiredElementMasters(winner, gPatch, False);")
+                    emit_guarded_copy("winner", bi)
+                    lines.append("    end")
+                else:
+                    # недостижимо: валидатор и guard'ы отклоняют неизвестные
+                    lines.append(f"    {kw} False then begin")
+                    lines.append(f"{bi}AddMessage('SKIP (unknown operation)');")
+                    lines.append("    end")
+            lines.append("    else")
+            lines.append("      AddMessage('SKIP (no applicable rule): ' + sig "
+                         "+ ' ' + IntToHex(FormID(e), 8));")
             lines.append("  end;")
             lines.append("")
 
@@ -4873,52 +6061,18 @@ class PolicyCompiler:
         lines.append("    CleanMasters(gPatch);")
         lines.append("    AddMessage('Masters cleaned, file marked as dirty');")
         lines.append("  end;")
-        lines.append("  if (gCopied = 0) and (gDeleted = 0) then begin")
+        lines.append("  if gCopied = 0 then begin")
         lines.append(
-            "    AddMessage('WARNING: no records copied or deleted - the patch is empty');"
+            "    AddMessage('WARNING: no records copied - the patch is empty');"
         )
         lines.append("    Result := 1;")
         lines.append("  end;")
-        lines.append("  if (gCopied = 0) and (gDeleted > 0) then")
-        lines.append("    AddMessage('NOTE: patch is empty; deletes were applied in source plugins');")
-        lines.append("  AddMessage('Policy patch complete: copied ' + IntToStr(gCopied) + ', deleted ' + IntToStr(gDeleted));")
+        lines.append("  AddMessage('Policy patch complete: copied ' + IntToStr(gCopied));")
         lines.append("end;")
         lines.append("")
         lines.append("end.")
 
         return "\n".join(lines)
-
-    @staticmethod
-    def _build_conditions(rule: PolicyRule) -> list:
-        conds: list = []
-        match = rule.match or {}
-
-        plugins = match.get("winner_plugin") or match.get("winner") or []
-        if plugins:
-            parts = [
-                f"SameText(winnerName, '{p.replace(chr(39), chr(39) * 2)}')"
-                for p in plugins
-            ]
-            conds.append("(" + " or ".join(parts) + ")")
-
-        source_plugins = match.get("source_plugin") or []
-        if source_plugins:
-            parts = [
-                f"SameText(GetFileName(e), '{p.replace(chr(39), chr(39) * 2)}')"
-                for p in source_plugins
-            ]
-            conds.append("(" + " or ".join(parts) + ")")
-
-        conflicts = match.get("conflicts")
-        if conflicts is True:
-            conds.append("(winnerName <> GetFileName(e))")
-
-        editor_id = match.get("record_editor_id")
-        if editor_id:
-            escaped = editor_id.replace("'", "''")
-            conds.append(f"(EditorID(e) matches '{escaped}')")
-
-        return conds
 
 # ---------------------------------------------------------------------------
 # Main dialog
@@ -5006,9 +6160,24 @@ class PluginCheckDelegate(QStyledItemDelegate):
 
 
 class MainDialog(QDialog):
+    # P0-1: маршалинг muтирующего вызова из фонового потока в GUI-поток.
+    # В реальном Qt emit из другого потока даёт queued-соединение — слот
+    # _on_confirm_requested исполняется в цикле событий GUI; в тестовом
+    # стенде сигнал вызывается синхронно в текущем потоке.
+    confirm_requested = pyqtSignal(dict)
+    # P1-8: диспетчер mobase-вызовов из рабочих/HTTP-потоков. Привязка
+    # к этому диалогу выполняется в __init__ через
+    # plugin.attach_dialog_dispatcher(self): emit из другого потока даёт
+    # queued connection — _run_dispatch_job исполняется в GUI-потоке.
+    dispatch_job = pyqtSignal(object)
+
     def __init__(self, plugin):
         super().__init__(plugin.parent_widget)
         self.plugin = plugin
+        # P1-8: диалог — GUI-получатель диспетчера mobase-вызовов
+        attach = getattr(plugin, "attach_dialog_dispatcher", None)
+        self.dispatcher = (attach(self) if callable(attach)
+                           else MainThreadDispatcher())
         self.organizer = plugin.organizer
         self.worker: Optional[Worker] = None
         # колбэки текущего воркера; дёргаются только в GUI-потоке
@@ -5017,6 +6186,8 @@ class MainDialog(QDialog):
         self._worker_on_error: Optional[Callable[[str], None]] = None
         self.last_script = ""
         self.widgets: dict = {}
+        # журнал аудита muтирующих вызовов (P0-1): в памяти + GUI-лог
+        self._audit_entries: list = []
 
         # реестр переводимых виджетов: (widget, key, mode, fmt)
         self._texts: list = []
@@ -5035,6 +6206,8 @@ class MainDialog(QDialog):
 
         self._load_settings()
         self._build_ui()
+        # P0-1: muтирующие вызовы подтверждает пользователь в GUI-потоке
+        self.confirm_requested.connect(self._on_confirm_requested)
         self._load_mcp_servers()
         self._install_shortcuts()
         self._load_probe_cache()
@@ -5094,6 +6267,7 @@ class MainDialog(QDialog):
         "enrich_descriptions": "bool",
         "llm_timeout": "int",
         "llm_max_tokens": "int",
+        "setup_done": "bool",
     }
 
     def _load_settings(self) -> None:
@@ -5150,6 +6324,14 @@ class MainDialog(QDialog):
         auto_check = getattr(self, "auto_tools_check", None)
         if auto_check is not None:
             values["auto_tools"] = auto_check.isChecked()
+
+        write_check = getattr(self, "allow_write_check", None)
+        if write_check is not None:
+            values["allow_write_tools"] = write_check.isChecked()
+
+        safe_check = getattr(self, "safe_mode_check", None)
+        if safe_check is not None:
+            values["safe_mode"] = safe_check.isChecked()
 
         enrich_check = getattr(self, "enrich_descriptions_check", None)
         if enrich_check is not None:
@@ -5257,14 +6439,30 @@ class MainDialog(QDialog):
 
     def _probe_fingerprint(self) -> str:
         """Состав профиля привязан к кэшу: без этого кэш показывает
-        конфликты от другого профиля."""
+        конфликты от другого профиля. P1-11: порядок загрузки важен
+        (победитель зависит от того, кто ниже), поэтому список НЕ
+        сортируется; дополнительно добавляются игра и профиль."""
         import hashlib
 
         try:
-            plugins = sorted(self.active_plugins())
+            plugins = list(self.active_plugins())
         except Exception:
             plugins = []
-        blob = "\n".join(plugins).encode("utf-8", errors="replace")
+        try:
+            game = self._nexus_domain()
+        except Exception:
+            game = ""
+        profile = ""
+        try:
+            if self.organizer is not None:
+                fn = getattr(self.organizer, "currentProfile", None)
+                if fn is not None:
+                    profile = str(fn() or "")
+        except Exception:
+            profile = ""
+        blob = "\n".join([game, profile] + plugins).encode(
+            "utf-8", errors="replace"
+        )
         return hashlib.sha1(blob).hexdigest()[:16]
 
     def _load_probe_cache(self) -> None:
@@ -5284,7 +6482,10 @@ class MainDialog(QDialog):
             return
 
         stored_fp = (data.get("meta") or {}).get("fingerprint", "")
-        self._probe_stale = bool(stored_fp) and stored_fp != self._probe_fingerprint()
+        # P1-11: нет отпечатка или несовпадение — безусловная устарелость
+        self._probe_stale = (not stored_fp) or (
+            stored_fp != self._probe_fingerprint()
+        )
 
         self.probe_structured = structured
 
@@ -5560,6 +6761,18 @@ class MainDialog(QDialog):
                 )
         self.policy_rules_view.setPlainText("\n".join(lines))
 
+    def _patch_generation_params(self) -> tuple:
+        """Единый helper параметров генерации: (patch_file, make_esl).
+
+        P2-3: preview_policy и generate_policy_patch должны использовать
+        одни и те же параметры — раньше preview компилировал с дефолтным
+        именем и без ESL-флага, показывая пользователю не тот результат.
+        """
+        return safe_patch_file_name(
+            self.patch_name.text().strip() or "LLM_PolicyPatch",
+            make_esl=self.patch_esl.isChecked(),
+        ), self.patch_esl.isChecked()
+
     def preview_policy(self) -> None:
         """Показать, что будет скомпилировано, без записи.
 
@@ -5586,14 +6799,21 @@ class MainDialog(QDialog):
             self.operation_error(self.t("err_no_policy"))
             return
 
+        # P2-3: те же параметры, что и у generate_policy_patch
+        patch_file, make_esl = self._patch_generation_params()
         try:
-            script = PolicyCompiler.compile(policies)
+            script = PolicyCompiler.compile(policies, patch_name=patch_file,
+                                            make_esl=make_esl)
         except Exception as exc:
             self.operation_error(self.t("operation_failed", err=safe_error(exc)))
             return
 
         self.policy_log.append(self.t("log_preview_header"))
         self.policy_log.append(self.t("log_preview_count", n=len(policies)))
+        self.policy_log.append(
+            self.t("log_preview_target", name=patch_file,
+                   esl="ESL" if make_esl else "ESP")
+        )
         self.policy_log.append(script)
 
     def generate_policy_patch(self) -> None:
@@ -5603,16 +6823,24 @@ class MainDialog(QDialog):
             self.operation_error(self.t("err_no_policy"))
             return
 
-        ordered, _missing, problems = self.policy_loader.resolve_dependencies(
+        ordered, missing, cycles = self.policy_loader.resolve_dependencies(
             list(self.policy_selection)
         )
-        if problems:
+        # P1-4: missing И циклы блокируют генерацию. Раньше missing вообще
+        # игнорировался (_missing), а цикл лишь логировался — и скрипт
+        # собирался с неполным/неопределённым набором политик.
+        if cycles or missing:
             self.policy_log.append(self.t("log_deps_issues"))
-            for p in problems:
+            for p in cycles:
                 self.policy_log.append(f"  • {p}")
-            if any(str(p).startswith("missing") for p in problems):
-                self.operation_error(self.t("err_deps_missing"))
-                return
+            for pid in sorted(set(missing)):
+                self.policy_log.append(f"  • {pid}")
+        if cycles:
+            self.operation_error(self.t("err_deps_cycle"))
+            return
+        if missing:
+            self.operation_error(self.t("err_deps_missing"))
+            return
 
         policies = [
             self.policy_loader.policies[pid]
@@ -5620,13 +6848,12 @@ class MainDialog(QDialog):
             if pid in self.policy_loader.policies
         ]
 
-        patch_file = safe_patch_file_name(
-            self.patch_name.text().strip() or "LLM_PolicyPatch",
-            make_esl=self.patch_esl.isChecked(),
-        )
+        # P2-3/P1-13: общий helper + ESL-флаг передаётся в compile
+        patch_file, make_esl = self._patch_generation_params()
 
         try:
-            script = PolicyCompiler.compile(policies, patch_name=patch_file)
+            script = PolicyCompiler.compile(policies, patch_name=patch_file,
+                                            make_esl=make_esl)
         except Exception as exc:
             self.operation_error(self.t("operation_failed", err=safe_error(exc)))
             return
@@ -5662,6 +6889,18 @@ class MainDialog(QDialog):
                 except Exception:
                     pass
 
+    def _patch_manifest(self) -> "PatchManifest":
+        """P1-10: ленивый манифест файлов, созданных этим плагином."""
+        m = getattr(self, "_patch_manifest_obj", None)
+        if m is None:
+            try:
+                base = _plugin_directory()
+            except Exception:
+                base = Path(".")
+            m = PatchManifest(base / "patch_manifest.json")
+            self._patch_manifest_obj = m
+        return m
+
     def run_policy_patch(self) -> None:
         self.policy_log.append(self.t("log_patch_header"))
 
@@ -5686,22 +6925,43 @@ class MainDialog(QDialog):
         overwrite_dir = self._mo2_overwrite_dir()
         game_data = self._game_data_dir()
 
+        # P1-10: до запуска ничего не удаляем наугад. Старый target,
+        # записанный в наш манифест (создан этим плагином ранее),
+        # резервируется в <имя>.mo2bak; чужой файл не трогаем вообще —
+        # xEdit перезапишет его при успехе, а при неудаче он останется
+        # на месте (раньше удалялся безусловно).
+        manifest = self._patch_manifest()
         target = overwrite_dir / patch_file
-        stale = [target]
+        stale_cands = [target]
         if game_data is not None:
-            stale.append(game_data / patch_file)
-        for old in stale:
-            if old.exists():
+            stale_cands.append(game_data / patch_file)
+        self._stale_patch_backups = []
+        for old in stale_cands:
+            if not old.exists():
+                continue
+            if manifest.is_ours(old):
+                bak = old.with_name(old.name + ".mo2bak")
                 try:
-                    old.unlink()
+                    if bak.exists():
+                        bak.unlink()
+                    old.replace(bak)
+                    self._stale_patch_backups.append(bak)
+                    self.policy_log.append(
+                        f"old patch backed up (manifest match): {bak}")
                 except Exception as exc:
-                    log_error(f"stale patch file not removed: {safe_error(exc)}")
+                    log_error(f"stale patch backup failed: "
+                              f"{safe_error(exc)}")
+            else:
+                self.policy_log.append(
+                    f"NOTE: pre-existing file not created by this plugin, "
+                    f"leaving untouched: {old}")
 
         args = [
             f"-script:{script}",
             "-autoexit",
             "-IKnowWhatImDoing",
-            "-AllowMasterFilesEdit",
+            # P0-2: -AllowMasterFilesEdit убран — скрипт работает только над
+            # копией в gPatch и не должен менять исходные плагины/мастеры
             "-autoMerge",
             "-nobuildrefs",
             "-quiet",
@@ -5823,8 +7083,14 @@ class MainDialog(QDialog):
         candidates.sort(key=lambda item: item[0])
         return candidates[0][1]
 
-    def _harvest_patch_file(self, name: str, overwrite_dir: Path) -> Optional[Path]:
-        """Если xEdit записал патч мимо Overwrite (в Data игры) — перенести."""
+    def _harvest_patch_file(self, name: str, overwrite_dir: Path,
+                            since=None) -> Optional[Path]:
+        """Если xEdit записал патч мимо Overwrite (в Data игры) — перенести.
+
+        P1-10: с параметром since переносится только файл, созданный в
+        текущем запуске xEdit (mtime >= since - 5 секунд); чужой/старый
+        файл с таким именем в Data остаётся на месте.
+        """
         exact = overwrite_dir / name
         if exact.is_file():
             return exact
@@ -5834,9 +7100,23 @@ class MainDialog(QDialog):
         cand = game_data / name
         if not cand.is_file():
             return None
+        if since is not None:
+            try:
+                if cand.stat().st_mtime < since - 5:
+                    self.policy_log.append(
+                        f"NOTE: {cand} is older than this xEdit run — "
+                        f"not moving it")
+                    return None
+            except Exception:
+                pass
         try:
             import shutil
             shutil.move(str(cand), str(exact))
+            try:
+                self._patch_manifest().record(exact)
+            except Exception as exc:
+                log_error(f"harvest manifest record failed: "
+                          f"{safe_error(exc)}")
             self.policy_log.append(
                 f"xEdit wrote the patch to {game_data} — moved to {overwrite_dir}"
             )
@@ -5848,7 +7128,8 @@ class MainDialog(QDialog):
     def _harvest_after_stop(self, state) -> bool:
         """Собрать патч после остановки ожидания; True — файл найден."""
         found = self._harvest_patch_file(state["target"].name,
-                                         state["target"].parent)
+                                         state["target"].parent,
+                                         since=state.get("started_at"))
         if found is None:
             return False
         state["on_ready"](found)
@@ -5856,6 +7137,12 @@ class MainDialog(QDialog):
 
     def _on_patch_ready(self, target: Path) -> None:
         self._set_patch_buttons(True)
+        # P1-10: новый патч записан в манифест — только такие файлы
+        # плагин имеет право удалять/перемещать
+        try:
+            self._patch_manifest().record(target)
+        except Exception as exc:
+            log_error(f"patch manifest record failed: {safe_error(exc)}")
         self.policy_log.append(self.t("patch_done", name=target.name))
         self.policy_log.append(self.t("log_apply_hint"))
         
@@ -5896,36 +7183,16 @@ class MainDialog(QDialog):
         for name in [f.name for f in entries[:30]]:
             self.policy_log.append(f"  {name}")
 
-        # --- Ищем наш файл: сначала точное имя, потом маска ---
+        # --- Ищем наш файл: только точное имя (P1-10) ---
+        # Fallback по маске убран: подстрока patch_name могла схватить
+        # старый/чужой файл, который затем удалялся из Overwrite.
         exact = overwrite_dir / expected
-        if exact.is_file():
-            candidates = [exact]
-        else:
-            candidates = [
-                f for f in entries
-                if (
-                    f.suffix.lower() in (".esp", ".esl")
-                    or f.suffix == ""                       # файлы без расширения
-                )
-                and patch_name.lower() in f.name.lower()
-            ]
-
-        if not candidates:
+        if not exact.is_file():
             self.operation_error(self.t("apply_not_found", name=expected))
             return
 
-        if len(candidates) > 1:
-            self.operation_error(
-                self.t("apply_ambiguous",
-                       names=", ".join(c.name for c in candidates[:5]))
-            )
-            return
-
-        esp_src = candidates[0]
-        esp_name = esp_src.name
-        if not esp_name.lower().endswith((".esp", ".esl")):
-            esp_name += ".esp"
-            self.policy_log.append(self.t("log_no_extension", name=esp_name))
+        esp_src = exact
+        esp_name = expected
         self.policy_log.append(self.t("log_found_file", name=esp_name))
 
         try:
@@ -5940,8 +7207,21 @@ class MainDialog(QDialog):
             return
 
         # --- Копируем в мод ---
-        mod_name = f"LLM Patches ({patch_name})"
-        mod_dir = mods_dir / mod_name
+        # P1-10: имя папки — из safe_mod_folder_name (сырой ввод поля не
+        # склеивается с путём), плюс проверка, что итоговый путь остался
+        # внутри mods (F10: patch_name=r"..\..\..\escaped" раньше
+        # создавал папку вне mods_dir).
+        mod_name = "LLM Patches (" + safe_mod_folder_name(patch_name) + ")"
+        try:
+            mods_root = mods_dir.resolve()
+            mod_dir = (mods_dir / mod_name).resolve()
+            if not mod_dir.is_relative_to(mods_root):
+                raise ValueError(f"mod folder escaped mods dir: {mod_dir}")
+        except Exception as exc:
+            self.operation_error(
+                self.t("log_mod_dir_error", err=safe_error(exc))
+            )
+            return
 
         try:
             mod_dir.mkdir(parents=True, exist_ok=True)
@@ -5952,33 +7232,59 @@ class MainDialog(QDialog):
             return
 
         esp_dst = mod_dir / esp_name
+        # P1-10: предыдущая версия плагина сохраняется как резервная
+        # копия (.mo2bak), а не удаляется молча
         if esp_dst.exists():
             try:
-                esp_dst.unlink()
+                bak = esp_dst.with_name(esp_dst.name + ".mo2bak")
+                if bak.exists():
+                    bak.unlink()
+                esp_dst.replace(bak)
             except Exception as exc:
-                log_error(f"old plugin file not removed: {safe_error(exc)}")
+                log_error(f"old plugin backup failed: {safe_error(exc)}")
 
+        # P1-10: атомарная запись — сначала временный файл в целевой
+        # папке, затем os.replace;.partial-плагин не остаётся
+        tmp_dst = mod_dir / (esp_name + ".tmp")
         try:
             import shutil
-            shutil.copy2(str(esp_src), str(esp_dst))
+            shutil.copy2(str(esp_src), str(tmp_dst))
+            os.replace(str(tmp_dst), str(esp_dst))
         except Exception as exc:
+            try:
+                tmp_dst.unlink()
+            except Exception as cleanup_exc:
+                log_error(f"tmp patch cleanup failed: "
+                          f"{safe_error(cleanup_exc)}")
             self.operation_error(
                 self.t("log_copy_failed", name=esp_name, err=safe_error(exc))
             )
             return
 
+        try:
+            self._patch_manifest().record(esp_dst)
+        except Exception as exc:
+            log_error(f"patch manifest record failed: {safe_error(exc)}")
+
         self.policy_log.append(self.t("log_mod_created", path=mod_dir))
 
-        # --- Удаляем из Overwrite (только наш файл) ---
-        try:
-            esp_src.unlink()
+        # --- Удаляем из Overwrite (только файл из нашего манифеста) ---
+        # P1-10: раньше удалялся любой найденный кандидат; теперь — только
+        # подтверждённый нами файл, иначе он остаётся в Overwrite.
+        if self._patch_manifest().is_ours(esp_src):
+            try:
+                esp_src.unlink()
+                self.policy_log.append(
+                    self.t("log_removed_from_overwrite", name=esp_name)
+                )
+            except Exception:
+                self.policy_log.append(
+                    self.t("log_delete_failed", name=esp_name)
+                )
+        else:
             self.policy_log.append(
-                self.t("log_removed_from_overwrite", name=esp_name)
-            )
-        except Exception:
-            self.policy_log.append(
-                self.t("log_delete_failed", name=esp_name)
-            )
+                f"NOTE: {esp_src} is not in the patch manifest — "
+                f"leaving it in Overwrite")
 
         # --- Обновляем списки MO2 ---
         try:
@@ -6050,6 +7356,104 @@ class MainDialog(QDialog):
 
     def t(self, key: str, **fmt) -> str:
         return t(key, self._lang, **fmt)
+
+    # ------------------- подтверждение записей (P0-1) ----------------------
+
+    CONFIRM_TIMEOUT_S = 300
+
+    def audit_write(self, tool: str, args: Any, result: str) -> None:
+        """Запись в журнал аудита muтирующих вызовов (P0-1).
+
+        Память + GUI-лог + лог плагина. Вызывается из любого потока;
+        policy_log (ThreadSafeLog) буферизует для GUI-потока.
+        """
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "tool": str(tool),
+            "args": _safe_json_dump(args)[:500],
+            "result": str(result),
+        }
+        self._audit_entries.append(entry)
+        try:
+            line = self.t(
+                "audit_write",
+                tool=entry["tool"], args=entry["args"],
+                result=entry["result"],
+            )
+        except Exception:
+            line = f"{entry['tool']}({entry['args']}) — {entry['result']}"
+        try:
+            self.policy_log.append(line)
+        except Exception:
+            pass
+        try:
+            log_info(line)
+        except Exception:
+            pass
+
+    def confirm_mutating_tool(self, name: str, args: dict) -> bool:
+        """Двухшаговое подтверждение muтирующего инструмента (P0-1).
+
+        Вызывается из EmbeddedMCPTools.call() — возможно, из фонового
+        потока (агентный цикл / HTTP-мост). Диалог показывается только
+        в GUI-потоке: запрос уходит сигналом confirm_requested (в Qt —
+        queued-соединение), этот поток ждёт результата через Event.
+        Таймаут / ошибка / отказ — False (fail-closed).
+        """
+        request = {
+            "name": str(name),
+            "args": args if isinstance(args, dict) else {},
+            "done": threading.Event(),
+            "result": False,
+        }
+        try:
+            self.confirm_requested.emit(request)
+        except Exception as exc:
+            log_error(f"confirm signal emit failed: {safe_error(exc)}")
+            self.audit_write(name, request["args"], "emit_error")
+            return False
+        if not request["done"].wait(self.CONFIRM_TIMEOUT_S):
+            self.audit_write(name, request["args"], "timeout")
+            return False
+        confirmed = bool(request["result"])
+        self.audit_write(
+            name, request["args"], "confirmed" if confirmed else "declined"
+        )
+        return confirmed
+
+    def _run_dispatch_job(self, job: "_DispatchJob") -> None:
+        """P1-8: слот диспетчера — исполняет замаршалированный вызов
+        в GUI-потоке (queued connection от рабочего/HTTP-потока)."""
+        job.run()
+
+    def _on_confirm_requested(self, request: dict) -> None:
+        """Слот GUI-потока: показать диалог подтверждения (P0-1)."""
+        confirmed = False
+        try:
+            name = request.get("name", "?")
+            args = request.get("args", {})
+            body = self.t(
+                "confirm_write_body",
+                tool=name, args=_safe_json_dump(args)[:500],
+            )
+            try:
+                yes = QMessageBox.StandardButton.Yes
+                no = QMessageBox.StandardButton.No
+            except AttributeError:
+                yes, no = 1, 0
+            resp = QMessageBox.question(
+                self,
+                self.t("confirm_write_title"),
+                body,
+                yes | no,
+                no,  # кнопка по умолчанию — «Нет» (fail-closed)
+            )
+            confirmed = resp == yes
+        except Exception as exc:
+            log_error(f"confirm dialog: {safe_error(exc)}")
+            confirmed = False
+        request["result"] = confirmed
+        request["done"].set()
 
     def _lbl(self, key: str, **fmt) -> QLabel:
         w = QLabel(self.t(key, **fmt))
@@ -6235,6 +7639,23 @@ class MainDialog(QDialog):
             "tip_auto_tools",
         )
         buttons.addWidget(self.auto_tools_check)
+
+        # P0-1: галочка «Разрешить изменения профиля» — открывает LLM
+        # muтирующие инструменты; каждый вызов всё равно подтверждается
+        self.allow_write_check = self._check(
+            "allow_write_tools",
+            self._as_bool(self.settings.get("allow_write_tools", False), False),
+            "tip_allow_write_tools",
+        )
+        buttons.addWidget(self.allow_write_check)
+
+        # Идея 5: безопасный режим — LLM не может изменять профиль вообще
+        self.safe_mode_check = self._check(
+            "safe_mode",
+            self._as_bool(self.settings.get("safe_mode", False), False),
+            "tip_safe_mode",
+        )
+        buttons.addWidget(self.safe_mode_check)
         buttons.addStretch()
 
         quick = QHBoxLayout()
@@ -6375,6 +7796,12 @@ class MainDialog(QDialog):
 
         llm_buttons.addWidget(test_llm)
         llm_buttons.addWidget(save_llm)
+
+        # Идея 16: мастер первичной настройки — доступен и повторно
+        wizard_btn = self._btn("wizard_open", tip="tip_wizard_open")
+        wizard_btn.clicked.connect(self.open_setup_wizard)
+        llm_buttons.addWidget(wizard_btn)
+
         llm_buttons.addStretch()
 
         layout.addLayout(form)
@@ -7328,13 +8755,12 @@ class MainDialog(QDialog):
             self.operation_error(self.t("operation_failed", err=safe_error(exc)))
             return
 
-        patch_file = safe_patch_file_name(
-            self.patch_name.text().strip() or "LLM_PolicyPatch",
-            make_esl=self.patch_esl.isChecked(),
-        )
+        # P2-3/P1-13: общий helper + ESL-флаг передаётся в compile
+        patch_file, make_esl = self._patch_generation_params()
 
         try:
-            script = PolicyCompiler.compile(policies, patch_name=patch_file)
+            script = PolicyCompiler.compile(policies, patch_name=patch_file,
+                                            make_esl=make_esl)
         except Exception as exc:
             self.operation_error(self.t("operation_failed", err=safe_error(exc)))
             return
@@ -7439,6 +8865,12 @@ class MainDialog(QDialog):
 
     def _wizard_llm_autoselect(self) -> None:
         """LLM выбирает победителей и применяет их к dropdown-ам."""
+        # P1-11: без свежего probe решения по конфликтам недоверенны —
+        # не запускать LLM по устаревшему кэшу
+        if self._probe_needs_refresh():
+            self.operation_error(self.t("err_probe_stale"))
+            return
+
         selected = self._wizard_selected_plugins()
         if len(selected) < 2:
             self.operation_error(self.t("err_need_plugins"))
@@ -7523,14 +8955,14 @@ class MainDialog(QDialog):
             self.operation_error(self.t("no_conflicts"))
             return
 
-        # --- Нет описаний вообще -> не тратим вызов LLM ---
-        # Модель по правилу 3 промпта обязана отказаться («Результат: не
-        # проверено»), парсер не находит строк, пользователь видит «тишину»
-        # вместо причины (лог MO2 05:18). Показываем причину сразу.
+        # --- Описаний вообще нет -> LLM выбирает по именам (P2-1) ---
+        # Раньше это был фатальный ранний возврат: автовыбор полностью
+        # отказывал без описаний, хотя промпт ветку desc_missing для
+        # отдельных описаний уже покрывает. Теперь — предупреждение и
+        # продолжение: надёжность ниже, но функция не мертва.
         if not any((descriptions.get(p, "") or "").strip() for p in selected):
             self.policy_log.append(self.t("log_autoselect_no_desc"))
-            self.operation_error(self.t("log_autoselect_no_desc"))
-            return
+            self.policy_log.append(self.t("log_autoselect_names_only"))
 
         # --- Описания ---
         desc_block: list = []
@@ -7586,6 +9018,24 @@ class MainDialog(QDialog):
                 log_error("autoselect apply exception:\n" + tb)
             except Exception:
                 pass
+
+    def _confirm_autoselect_changes(self, changes: list) -> bool:
+        """Идея 15: явное подтверждение перед применением ответа модели.
+
+        Отдельный метод: тесты подменяют его без Qt-диалога. Возвращает
+        True только при «Применить изменения».
+        """
+        lines = "\n".join(f"• {g}: {cur} → {w}" for g, cur, w in changes)
+        yes = QMessageBox.StandardButton.Yes if QT6 else QMessageBox.Yes
+        no = QMessageBox.StandardButton.No if QT6 else QMessageBox.No
+        resp = QMessageBox.question(
+            self,
+            self.t("autoselect_confirm_title"),
+            self.t("autoselect_confirm_text") + "\n\n" + lines,
+            yes | no,
+            yes,
+        )
+        return resp == yes
 
     def _llm_autoselect_apply_inner(self, answer) -> None:
         self.policy_log.append("[build 0606b] apply start")
@@ -7746,6 +9196,36 @@ class MainDialog(QDialog):
             self.policy_log.append(self.t(
                 "log_unanswered_cats", names=", ".join(sorted(unanswered))
             ))
+
+        # Идея 15: ответ модели — рекомендация, а не основание менять
+        # профиль. Сначала показываем список изменений (текущий победитель
+        # → предлагаемый), применяем только после явного подтверждения.
+        tree = self.wizard_tree
+        changes: list = []
+        for i in range(tree.topLevelItemCount()):
+            cat = tree.topLevelItem(i)
+            cg = str(cat.data(
+                0, Qt.ItemDataRole.UserRole if QT6 else Qt.UserRole) or "")
+            w = applied_winners.get(cg)
+            if not w:
+                g = find_group(cat.text(0))
+                w = applied_winners.get(g) if g else None
+            if not w:
+                continue
+            cur = "—"
+            for j in range(cat.childCount()):
+                combo = tree.itemWidget(cat.child(j), 3)
+                if isinstance(combo, QComboBox):
+                    cur = combo.currentText() or "—"
+                    break
+            changes.append((cg or cat.text(0), cur, w))
+        if changes:
+            self.policy_log.append(self.t("log_changes_preview_title"))
+            for g, cur, w in changes:
+                self.policy_log.append(f"  {g}: {cur} → {w}")
+            if not self._confirm_autoselect_changes(changes):
+                self.policy_log.append(self.t("log_autoselect_canceled"))
+                return
 
         # --- Применяем к дереву ---
         # категория берётся из data(0), а не из текста: текст меняется
@@ -7961,7 +9441,8 @@ class MainDialog(QDialog):
             f"-script:{script_path}",
             "-autoexit",
             "-IKnowWhatImDoing",
-            "-AllowMasterFilesEdit",
+            # P0-2: -AllowMasterFilesEdit убран из штатного запуска — скрипт
+            # работает только над копией в gPatch и не должен трогать мастеры.
         ]
 
         try:
@@ -8046,6 +9527,18 @@ class MainDialog(QDialog):
         if kind == "probe":
             self._stop_probe_spinner()
 
+    def _finish_patch_wait(self, is_probe: bool, message: str) -> None:
+        """Единая терминальная ветка ожидания: лог + возврат кнопок патча.
+
+        P2-2: раньше кнопки «Сгенерировать/Применить патч» выключались при
+        старте ожидания и не включались никогда при таймауте, остановке
+        процесса или ошибке stat — UI залипал в полурабочем состоянии.
+        Probe-ожидание кнопки не трогало.
+        """
+        self.policy_log.append(message)
+        if not is_probe:
+            self._set_patch_buttons(True)
+
     def _tick_file_wait(self) -> None:
         state = getattr(self, "_wait_state", None)
         if state is None:
@@ -8065,9 +9558,11 @@ class MainDialog(QDialog):
             self._stop_file_wait()
             if harvested:
                 return
-            self.policy_log.append(
+            # P2-2: раньше лог писался, но кнопки патча не возвращались
+            self._finish_patch_wait(
+                is_probe,
                 self.t("probe_timeout" if is_probe else "patch_timeout",
-                       n=elapsed)
+                       n=elapsed),
             )
             return
 
@@ -8076,8 +9571,11 @@ class MainDialog(QDialog):
             self._stop_file_wait()
             if harvested:
                 return
-            self.policy_log.append(
-                self.t("probe_process_exit" if is_probe else "patch_process_exit")
+            # P2-2: то же — процесс завершился без результата
+            self._finish_patch_wait(
+                is_probe,
+                self.t("probe_process_exit" if is_probe
+                       else "patch_process_exit"),
             )
             return
 
@@ -8088,8 +9586,11 @@ class MainDialog(QDialog):
         try:
             stat = target.stat()
         except OSError as exc:
-            self.policy_log.append(self.t("log_report_read_error",
-                                          err=safe_error(exc)))
+            # P2-2: ошибка stat тоже терминальна — кнопки не должны залипать
+            self._finish_patch_wait(
+                is_probe,
+                self.t("log_report_read_error", err=safe_error(exc)),
+            )
             self._stop_file_wait()
             return
 
@@ -8322,17 +9823,32 @@ class MainDialog(QDialog):
         esp_count = sum(1 for p in plugins if p.lower().endswith(".esp"))
         esm_count = sum(1 for p in plugins if p.lower().endswith(".esm"))
         esl_count = sum(1 for p in plugins if p.lower().endswith(".esl"))
+        # P2-4: light-счётчик из заголовка плагина (isLightFlagged), а не из
+        # расширения; если API недоступен — не показываем его вообще.
+        light_count = None
+        try:
+            pl = self.organizer.pluginList()
+            light_count = sum(
+                1 for p in plugins if _plugin_light_flag(pl, p)[0]
+            )
+        except Exception:
+            pass
 
         parts.append(
             "ACTIVE PLUGINS (EXACT NAMES — do NOT change extensions):"
         )
-        parts.append(
+        counts = (
             f"File type counts: .esp={esp_count}, .esm={esm_count}, "
-            f".esl={esl_count}, total={len(plugins)}"
+            f".esl={esl_count} (by extension), total={len(plugins)}"
         )
+        if light_count is not None:
+            counts += f", light_flagged={light_count} (from plugin headers)"
+        parts.append(counts)
         parts.append(
             "IMPORTANT: .esm are master files, .esp are regular plugins, "
-            ".esl are light plugins. Use EXACTLY the extensions shown below."
+            ".esl are light plugins by extension. Light status comes from "
+            "the plugin's header flag, NOT the extension: an .esp can be "
+            "light (ESPFE). Use EXACTLY the extensions shown below."
         )
         add_list("ACTIVE PLUGINS:", plugins)
 
@@ -8346,13 +9862,15 @@ class MainDialog(QDialog):
         needs_conflicts = any(kw in q_lower for kw in conflict_keywords)
 
         probe = getattr(self, "probe_conflicts", None)
-        if needs_conflicts and probe:
+        # P1-11: устаревшие конфликты (другой load order/профиль) не даём LLM
+        probe_stale = bool(getattr(self, "_probe_stale", False))
+        if needs_conflicts and probe and not probe_stale:
             top = probe.most_common(30)
             parts.append("CONFIRMED CONFLICTS (from xEdit probe):")
             for (sig, pa, pb), cnt in top:
                 parts.append(f"- {sig}  {pa}  ↔  {pb}  ({cnt} records)")
             parts.append("")
-        elif needs_conflicts and not probe:
+        elif needs_conflicts and not probe and not probe_stale:
             parts.append(
                 "CONFIRMED CONFLICTS: " + self.t("ctx_no_conflicts")
             )
@@ -8648,7 +10166,8 @@ class MainDialog(QDialog):
             self.nexus_app.text().strip() if hasattr(self, "nexus_app") else PLUGIN_NAME
         )
 
-    def _fetch_nexus_descriptions(self, plugins: list) -> dict:
+    def _fetch_nexus_descriptions(self, plugins: list,
+                                  cancel: Optional[threading.Event] = None) -> dict:
         """Nexus: сначала кэш описаний, потом API по mod_id."""
         result: dict = {}
 
@@ -8684,6 +10203,11 @@ class MainDialog(QDialog):
                 pass
         cache_size = len(getattr(bridge, "cache", {}) or {})
         self.policy_log.append(self.t("log_cache_size", n=cache_size))
+        # Идея 11b: негативный кэш промахов (in-memory, TTL 24 ч) —
+        # плагин, для которого прошлый прогон уже ходил в API и не
+        # нашёл описания, не расходуя запросы повторно.
+        if not hasattr(self, "_miss_cache"):
+            self._miss_cache: dict = {}
         # один мод не описывает два плагина: второй раз тот же summary
         # только путает LLM (лог 13:51 — «описания идентичны (дубликат)»)
         used_ids: set = set()
@@ -8704,6 +10228,9 @@ class MainDialog(QDialog):
                 pass        
 
         for plugin in plugins:
+            # P1-7: отмена между плагинами — worker освобождается сразу,
+            # не дожидаясь окончания цикла обогащения
+            _check_cancel(cancel)
             try:
                 # Имя плагина без расширения
                 base = plugin
@@ -8714,6 +10241,8 @@ class MainDialog(QDialog):
                 base = re.sub(r"([a-z])([A-Z])", r"\1 \2", base)
                 base = base.replace("_", " ").replace("-", " ")
                 base = re.sub(r"\s+", " ", base).strip()
+                # ключ негативного кэша: домен + нормализованное имя
+                miss_key = f"{domain}|{base.lower()}"
 
                 self.policy_log.append(self.t("log_cache_search", query=base))
 
@@ -8806,11 +10335,20 @@ class MainDialog(QDialog):
 
                     if summary:
                         result[plugin] = summary
+                        self._miss_cache.pop(miss_key, None)
                         if str(entry.get("mod_id") or ""):
                             used_ids.add(str(entry["mod_id"]))
                         self.policy_log.append(
                             self.t("log_result_chars", n=len(summary))
                         )
+                    continue
+
+                # 2b. Идея 11b: негативный кэш промахов — прошлый прогон
+                #    уже проверял это имя в API и ничего не нашёл; не
+                #    тратим GraphQL/web-запросы в течение TTL.
+                miss_until = float(self._miss_cache.get(miss_key, 0.0))
+                if miss_until > time.time():
+                    self.policy_log.append(self.t("log_miss_cached"))
                     continue
 
                 # 3. В кэше нет — идём в API напрямую, без браузерного
@@ -8870,6 +10408,7 @@ class MainDialog(QDialog):
                                 )
                                 result[plugin] = summary
                                 used_ids.add(mod_id)
+                                self._miss_cache.pop(miss_key, None)
                                 self.policy_log.append(
                                     self.t("log_result_chars", n=len(summary))
                                 )
@@ -8880,12 +10419,20 @@ class MainDialog(QDialog):
                                 )
                                 continue
                             self.policy_log.append(self.t("log_mod_info_empty"))
+                            self._miss_cache[miss_key] = (
+                                time.time() + _MISS_TTL_SECONDS
+                            )
+                            self.policy_log.append(self.t("log_miss_recorded"))
                         except Exception as exc:
                             self.policy_log.append(
                                 self.t("log_mod_info_err", err=safe_error(exc))
                             )
                     else:
                         self.policy_log.append(self.t("log_nexus_search_miss"))
+                        self._miss_cache[miss_key] = (
+                            time.time() + _MISS_TTL_SECONDS
+                        )
+                        self.policy_log.append(self.t("log_miss_recorded"))
 
             except Exception as exc:
                 log_error(f"Nexus bridge {plugin}: {safe_error(exc)}")
@@ -9059,7 +10606,12 @@ class MainDialog(QDialog):
             self.policy_log.append(self.t("log_nexus_section"))
             nexus_data = {}
             try:
-                nexus_data = self._fetch_nexus_descriptions(missing)
+                nexus_data = self._fetch_nexus_descriptions(
+                    missing, cancel=self._cancel_event
+                )
+            except InterruptedError:
+                # P1-7: отмена — тихо выходим, не логируем как ошибку
+                return result
             except Exception as exc:
                 log_error(f"Nexus block failed: {safe_error(exc)}")
                 self.policy_log.append(self.t("log_nexus_err", err=safe_error(exc)))
@@ -9114,28 +10666,6 @@ class MainDialog(QDialog):
             ))
 
         return result
-
-       
-    def _mod_category_score(self, plugin_name: str, group: str) -> int:
-        """Оценка, насколько плагин относится к категории group.
-
-        Возвращает 0, если не относится; >0 — относится (чем больше, тем сильнее).
-        """
-        name = plugin_name.lower()
-        score = 0
-
-        # +2 за прямое совпадение ключевого слова категории
-        for kw in CATEGORY_KEYWORDS.get(group, []):
-            if kw in name:
-                score += 2
-
-        # +1, если мод похож на фикс/патч — он может всё
-        for kw in CATEGORY_KEYWORDS.get("fix", []):
-            if kw in name:
-                score += 1
-                break
-
-        return score
 
     # ----------------------------- operations ------------------------------
 
@@ -9397,6 +10927,21 @@ class MainDialog(QDialog):
             ),
         )
 
+    def open_setup_wizard(self) -> None:
+        """Идея 16: открыть мастер первичной настройки.
+
+        Вызывается кнопкой «Первый запуск» и автоматически при первом
+        открытии плагина (настройка setup_done не выставлена).
+        """
+        try:
+            wizard = SetupWizard(self)
+            if QT6:
+                wizard.exec()
+            else:
+                wizard.exec_()
+        except Exception as exc:
+            log_error(f"setup wizard: {safe_error(exc)}")
+
     def test_llm(self) -> None:
         try:
             llm = self.make_llm()
@@ -9570,6 +11115,55 @@ class MainDialog(QDialog):
             return result
         return json.dumps(result, ensure_ascii=False, indent=2)
 
+    def _estimate_msg_tokens(self, msg: dict) -> int:
+        """Грубая оценка числа токенов сообщения (~4 символа на токен)."""
+        content = msg.get("content") or ""
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+        return max(len(content) // 4 + 4, 1)
+
+    def _enforce_context_budget(self, messages: list) -> list:
+        """Идея 14: бюджет контекста и tool-результатов.
+
+        Если суммарная оценка превышает context_token_budget, старые
+        tool-ходы удаляются целыми группами (assistant с tool_calls + его
+        tool-ответы), чтобы не рвать пары tool_call_id. System-промпт и
+        первый user-промпт никогда не обрезаются. О факте обрезки
+        пользователь видит в журнале политики.
+        """
+        budget = self._as_int(
+            self.settings.get("context_token_budget"), 6000
+        )
+        if budget <= 0 or len(messages) <= 2:
+            return messages
+        total = sum(self._estimate_msg_tokens(m) for m in messages)
+        if total <= budget:
+            return messages
+        removed = 0
+        i = 2
+        while i < len(messages) and total > budget:
+            msg = messages[i]
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                group_end = i + 1
+                while (
+                    group_end < len(messages)
+                    and messages[group_end].get("role") == "tool"
+                ):
+                    group_end += 1
+                total -= sum(
+                    self._estimate_msg_tokens(m)
+                    for m in messages[i:group_end]
+                )
+                removed += group_end - i
+                del messages[i:group_end]
+            else:
+                i += 1
+        if removed:
+            self.policy_log.append(
+                self.t("agent_budget_trimmed", n=removed, est=total)
+            )
+        return messages
+
     def run_agent_loop(
         self,
         system_prompt: str,
@@ -9585,14 +11179,19 @@ class MainDialog(QDialog):
             llm = self.make_llm()
         transcript: list = []
         conversation = user_prompt
-        history: list = []
         seen_signatures: set = set()
         seen_urls: set = set()
         fetch_budget = 4
         fetched = 0
-        # общий бюджет результатов: без него conversation раздувается
-        # до десятков тысяч символов и упирается в max_tokens
-        result_budget = 8000
+        # P1-9: единый список messages — источник истины для tool-режима:
+        # [system, user] + assistant(tool_calls) + tool на каждый вызов.
+        # Текстовый conversation с дописанными результатами здесь больше
+        # не используется — он остаётся только для режима без tools.
+        messages: list = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        provider = getattr(llm, "provider", "")
 
         # ============================================================
         # Нативная передача tools.
@@ -9603,11 +11202,25 @@ class MainDialog(QDialog):
         #tools включаются только когда пользователь их включил.
         # ============================================================
         tools_native: list = []
+        # P0-1: muтирующие инструменты (изменение профиля/плагинов) не
+        # показываются LLM, пока пользователь явно не включил галочку
+        # «Разрешить изменения профиля». Даже если модель всё же вернёт
+        # такой вызов, EmbeddedMCPTools.call() откажет без подтверждения.
+        allow_write = self._as_bool(
+            self.settings.get("allow_write_tools", False), False
+        )
         if self._as_bool(self.settings.get("auto_tools", True), True):
             try:
                 mcp_tools = self.plugin.mcp.tools_list(EMBEDDED_SERVER_NAME)
                 tool_list = (mcp_tools or {}).get("tools", []) or []
+                write_hidden = 0
                 for tool in tool_list:
+                    mutating = bool(tool.get("mutating")) or bool(
+                        (tool.get("annotations") or {}).get("destructiveHint")
+                    )
+                    if mutating and not allow_write:
+                        write_hidden += 1
+                        continue
                     tools_native.append({
                         "type": "function",
                         "function": {
@@ -9617,6 +11230,10 @@ class MainDialog(QDialog):
                                           or {"type": "object", "properties": {}},
                         },
                     })
+                if write_hidden:
+                    self.policy_log.append(
+                        self.t("agent_write_tools_hidden", n=write_hidden)
+                    )
                 self.policy_log.append(
                     self.t("agent_tools_sent", n=len(tools_native))
                 )
@@ -9654,13 +11271,20 @@ class MainDialog(QDialog):
                 )
                 break
 
+            # Идея 14: перед каждым шагом — бюджет контекста; старые
+            # tool-ходы обрезаются целыми группами.
+            messages = self._enforce_context_budget(messages)
+
             try:
                 response = llm.chat(
                     system_prompt,
-                    conversation,
+                    user_prompt,
                     cancel=cancel,
                     tools=tools_native if tools_native else None,
-                    history=history if history else None,
+                    # P1-9: источник истины — единый список messages;
+                    # результаты инструментов идут структурой, а не
+                    # конкатенацией в user-текст
+                    history=messages[2:] if len(messages) > 2 else None,
                 )
             except Exception as exc:
                 transcript.append(
@@ -9692,21 +11316,53 @@ class MainDialog(QDialog):
                     html.escape(content).replace(chr(10), "<br>")
                 )
 
-            # Выполняем tool_calls
-            tool_results: list = []
-            step_messages: list = []
+            # P1-9: один assistant-шаг на весь массив tool_calls, затем
+            # по одному tool-сообщению на каждый вызов — включая дубль,
+            # ошибку и авто-чтение. Все tool_call_id получают пару.
+            step_calls: list = []
+            step_tool_msgs: list = []
             for call in native_calls:
-                if cancel is not None and cancel.is_set():
-                    break
-
                 name = call.get("name", "")
                 args = call.get("arguments", {})
+                call_id = call.get("id") or f"call_{name}_{step}_{len(step_calls)}"
+
+                if cancel is not None and cancel.is_set():
+                    # оставшиеся вызовы тоже получают пару tool-сообщений,
+                    # иначе строгий провайдер отвернёт весь шаг
+                    step_calls.append({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": tool_call_arguments_payload(
+                                args, provider
+                            ),
+                        },
+                    })
+                    step_tool_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": self.t("cancelled_hint"),
+                    })
+                    continue
 
                 signature = f"{name}:{json.dumps(args, sort_keys=True)}"
                 if signature in seen_signatures:
-                    tool_results.append(
-                        self.t("agent_tool_skipped", name=name)
-                    )
+                    step_calls.append({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": tool_call_arguments_payload(
+                                args, provider
+                            ),
+                        },
+                    })
+                    step_tool_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": self.t("agent_tool_skipped", name=name),
+                    })
                     continue
                 seen_signatures.add(signature)
 
@@ -9717,33 +11373,18 @@ class MainDialog(QDialog):
 
                 try:
                     result = self.plugin.mcp.tools_call(
-                        EMBEDDED_SERVER_NAME, name, args
+                        EMBEDDED_SERVER_NAME, name, args, cancel=cancel
                     )
                     text_result = self._extract_mcp_text(result)
-                    # результат режем: иначе conversation растёт бесконтрольно
+                    # результат режем: иначе история растёт бесконтрольно
                     text_result = text_result[:2000]
-                    tool_results.append(
-                        self.t("agent_tool_result", name=name, text=text_result)
-                    )
+                    tool_content = text_result
                     transcript.append(
                         f"<pre>{html.escape(text_result[:1000])}</pre>"
                     )
-                    step_messages.append({
-                        "role": "assistant",
-                        "content": content or "",
-                        "tool_calls": [{
-                            "id": call.get("id") or f"call_{name}_{step}",
-                            "type": "function",
-                            "function": {"name": name, "arguments": args},
-                        }],
-                    })
-                    step_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call.get("id") or f"call_{name}_{step}",
-                        "content": text_result,
-                    })
 
                     # ↓↓↓ СЮДА ВСТАВЛЯЕМ БЛОК АВТО-ЧТЕНИЯ ↓↓↓
+                    auto_parts: list = []
                     if name == "web_search":
                         try:
                             items = result if isinstance(result, list) else []
@@ -9808,7 +11449,9 @@ class MainDialog(QDialog):
                                                     "skyrimspecialedition",
                                                     mod_id,
                                                 )
-                                                name = info.get("name", "")
+                                                # P1-9: не затеняем `name`
+                                                # инструмента именем мода
+                                                mod_name = info.get("name", "")
                                                 author = info.get("author", "")
                                                 summary = (
                                                     info.get("summary") or
@@ -9817,13 +11460,13 @@ class MainDialog(QDialog):
                                                 version = info.get("version", "")
                                                 text_read = (
                                                     f"[Nexus API #{mod_id}]\n"
-                                                    f"{self.t('data_title')}: {name}\n"
+                                                    f"{self.t('data_title')}: {mod_name}\n"
                                                     f"{self.t('data_author')}: {author}\n"
                                                     f"{self.t('data_version')}: {version}\n"
                                                     f"Description: {summary}"
                                                 )
                                                 transcript.append(
-                                                    f"<i>{html.escape(self.t('agent_nexus_api', id=mod_id, name=name[:60]))}</i>"
+                                                    f"<i>{html.escape(self.t('agent_nexus_api', id=mod_id, name=mod_name[:60]))}</i>"
                                                 )
                                             except Exception as exc_api:
                                                 log_error(
@@ -9848,8 +11491,11 @@ class MainDialog(QDialog):
                                             f"<i>{html.escape(self.t('agent_auto_read', url=url[:80]))}</i>"
                                         )
 
-                                    tool_results.append(
-                                        f"[source {url}]\n{text_read}"
+                                    # P1-9: авто-результат уходит в
+                                    # tool-сообщение с явной пометкой
+                                    # источника, а не в текст-conversation
+                                    auto_parts.append(
+                                        f"[auto web_read {url}]\n{text_read}"
                                     )
 
                                 except Exception as exc:
@@ -9860,23 +11506,62 @@ class MainDialog(QDialog):
                             log_error(f"auto web_read pipeline: {safe_error(exc)}")
                     # ↑↑↑ КОНЕЦ БЛОКА АВТО-ЧТЕНИЯ ↑↑↑
 
+                    if auto_parts:
+                        # P1-9: авто-чтение тоже видно модели — результат
+                        # дописывается в то же tool-сообщение с явной
+                        # пометкой источника
+                        tool_content = (
+                            tool_content + "\n\n" + "\n\n".join(auto_parts)
+                        )[:4000]
+
+                    step_calls.append({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": tool_call_arguments_payload(
+                                args, provider
+                            ),
+                        },
+                    })
+                    step_tool_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_content,
+                    })
+
                 except Exception as exc:
                     err = f"{type(exc).__name__}: {exc}"
-                    tool_results.append(self.t("agent_tool_error", name=name, err=err))
+                    step_calls.append({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": tool_call_arguments_payload(
+                                args, provider
+                            ),
+                        },
+                    })
+                    step_tool_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": self.t("agent_tool_error", name=name, err=err),
+                    })
                     transcript.append(
                         f"<span style='color:#cc3333'>{html.escape(err)}</span>"
                     )
 
-            # Формируем следующий запрос — уже с результатами
-            joined = "\n\n".join(tool_results)
-            if len(joined) > result_budget:
-                joined = joined[:result_budget] + "\n" + self.t("context_truncated")
-            conversation = (
-                f"{conversation}\n\n"
-                f"{self.t('agent_results_header')}\n{joined}\n\n"
-                f"{self.t('agent_continue_hint')}"
-            )
-            history.extend(step_messages)
+            # P1-9: шаг уходит в единый список messages целиком — один
+            # assistant с полным массивом tool_calls и по одному tool на
+            # каждый вызов. Конкатенация результатов в user-текст больше
+            # не нужна: провайдер видит структурированную историю.
+            if step_calls:
+                messages.append({
+                    "role": "assistant",
+                    "content": content or "",
+                    "tool_calls": step_calls,
+                })
+                messages.extend(step_tool_msgs)
         else:
             transcript.append(
                 f"<i>{html.escape(self.t('agent_step_limit'))}</i>"
@@ -10022,32 +11707,6 @@ class MainDialog(QDialog):
             self.xedit.setText(path)
             self._save_settings()
 
-    def load_selected_plugins(self) -> None:
-        plugins = self.active_plugins()
-        self.plugin_edit.setPlainText("\n".join(plugins))
-
-    def generate_patch(self) -> None:
-        # виджеты читаем в главном потоке: Worker получает только значения
-        plugins = self.plugin_edit.toPlainText().splitlines()
-        patch_name = self.patch_name.text().strip() or "LLM_AutoPatch"
-        make_esl = self.patch_esl.isChecked()
-        self._patch_target_name = safe_patch_file_name(patch_name, make_esl=make_esl)
-
-        def generate() -> str:
-            return PatchGenerator.generate(
-                patch_name=patch_name,
-                plugins=plugins,
-                make_esl=make_esl,
-                output_dir=tempfile.gettempdir(),
-            )
-
-        self.start_worker(generate, self.patch_generated)
-
-    def patch_generated(self, path: str) -> None:
-        self.last_script = path
-        self.patch_log.append(self.t("script_created", path=path))
-        log_info(f"xEdit script created: {path}")
-
     # ----------------------------- shortcuts -------------------------------
 
     def _install_shortcuts(self) -> None:
@@ -10058,6 +11717,13 @@ class MainDialog(QDialog):
         self.shortcut_send.activated.connect(self.send_message)
 
     def closeEvent(self, event) -> None:
+        # P1-6: закрытие окна БОЛЬШЕ НЕ ОСТАНАВЛИВАЕТ СЕРВИСЫ. Bridge и
+        # внешние MCP продолжают работать, пока плагин не выгружается: иначе
+        # после первого закрытия окна локальный /mcp и настроенные внешние
+        # MCP-серверы становились недоступны до перезапуска MO2 (watchdog не
+        # перезапускал их — stop() снимал desired). Сервисы гасятся только
+        # в _shutdown() (atexit/dispose) или явной кнопкой остановки.
+
         # таймеры: без них диалог «живёт» после закрытия и пишет в мёртвый UI
         for attr in ("_probe_timer", "_run_wait_timer", "_wait_timer",
                      "_log_flush_timer"):
@@ -10068,13 +11734,13 @@ class MainDialog(QDialog):
                 except Exception:
                     pass
 
+        # Worker: инициируем отмену, но НЕ ждём — блокирующий wait(2000)
+        # вешал GUI на 2 секунды. Диалог кэшируется в plugin.dialog и жив,
+        # поэтому терминальный callback воркера попадёт в скрытый, но
+        # валидный виджет; повторное открытие окна не мешает.
         if self.worker and self.worker.isRunning():
-            self.worker.cancel()
-            self.worker.wait(2000)
-
-        for name in list(self.plugin.mcp.servers):
             try:
-                self.plugin.mcp.stop(name)
+                self.worker.cancel()
             except Exception:
                 pass
 
@@ -10088,11 +11754,6 @@ class MainDialog(QDialog):
                     pass
 
         try:
-            self.plugin.bridge.stop()
-        except Exception:
-            pass
-
-        try:
             self._save_settings()
         except Exception as exc:
             log_error(f"closeEvent save: {safe_error(exc)}")
@@ -10100,6 +11761,355 @@ class MainDialog(QDialog):
         # диалог кэшируется в plugin.dialog: не разрушаем его,
         # иначе повторное открытие даёт битый виджет
         event.accept()
+
+
+class SetupWizard(QDialog):
+    """Идея 16: мастер первичной настройки.
+
+    Четыре шага: провайдер и URL -> проверка соединения и тест
+    tool-calling -> режим работы (safe_mode / мутирующие инструменты) ->
+    приватность и завершение. Сетевые проверки идут в потоке Worker
+    (GUI не блокируется), результат — в строке статуса. Чистая часть
+    «Завершить» вынесена в wizard_apply_values() и тестируется без Qt.
+    """
+
+    def __init__(self, dialog: "MainDialog"):
+        super().__init__(dialog)
+        self.dialog = dialog
+        self._page = 0
+        self._worker = None
+        self._check_callbacks = None
+        self.setWindowTitle(dialog.t("wizard_title"))
+        self.resize(620, 540)
+        self._build()
+        self._show_page(0)
+
+    # ----------------------------- build ---------------------------------
+
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        self.pages: list = []
+        self.pages.append(self._page_provider())
+        self.pages.append(self._page_connection())
+        self.pages.append(self._page_mode())
+        self.pages.append(self._page_privacy())
+
+        nav = QHBoxLayout()
+        self.back_btn = QPushButton(self.dialog.t("wizard_back"))
+        self.next_btn = QPushButton(self.dialog.t("wizard_next"))
+        self.back_btn.clicked.connect(self._prev)
+        self.next_btn.clicked.connect(self._next)
+        nav.addWidget(self.back_btn)
+        nav.addStretch()
+        nav.addWidget(self.next_btn)
+        root.addLayout(nav)
+
+    def _page_provider(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        hint = QLabel(self.dialog.t("wizard_provider_hint"))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self.provider = QComboBox()
+        self.provider.addItems(["ollama", "lmstudio", "openai"])
+        current = str(self.dialog.settings.get("llm_provider", "ollama"))
+        idx = self.provider.findText(current)
+        if idx >= 0:
+            self.provider.setCurrentIndex(idx)
+        else:
+            self.provider.addItem(current)
+            self.provider.setCurrentIndex(self.provider.findText(current))
+
+        self.url_edit = QLineEdit(str(self.dialog.settings.get("llm_url", "")))
+        self.model_edit = QLineEdit(str(self.dialog.settings.get("llm_model", "")))
+        self.key_edit = QLineEdit(str(self.dialog.settings.get("llm_api_key", "")))
+        self.key_edit.setEchoMode(
+            QLineEdit.EchoMode.Password if QT6 else QLineEdit.Password
+        )
+
+        form.addRow(self.dialog.t("provider"), self.provider)
+        form.addRow(self.dialog.t("url"), self.url_edit)
+        form.addRow(self.dialog.t("model"), self.model_edit)
+        form.addRow(self.dialog.t("api_key"), self.key_edit)
+        layout.addLayout(form)
+        layout.addStretch()
+        return page
+
+    def _page_connection(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        hint = QLabel(self.dialog.t("wizard_check_hint"))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        btns = QHBoxLayout()
+        self.check_btn = QPushButton(self.dialog.t("wizard_check_conn"))
+        self.toolcall_btn = QPushButton(self.dialog.t("wizard_toolcall_test"))
+        self.check_btn.clicked.connect(self._check_connection)
+        self.toolcall_btn.clicked.connect(self._toolcall_test)
+        btns.addWidget(self.check_btn)
+        btns.addWidget(self.toolcall_btn)
+        btns.addStretch()
+        layout.addLayout(btns)
+
+        self.conn_status = QLabel(self.dialog.t("wizard_not_checked"))
+        self.conn_status.setWordWrap(True)
+        self.conn_status.setStyleSheet(
+            "background: #1b2027; color: #8b95a5; padding: 6px; "
+            "border-radius: 4px;"
+        )
+        layout.addWidget(self.conn_status)
+
+        # список найденных моделей: выбор подставляет имя в model_edit
+        self.model_combo = QComboBox()
+        self.model_combo.setVisible(False)
+        self.model_combo.currentTextChanged.connect(self._on_model_picked)
+        layout.addWidget(self.model_combo)
+        layout.addStretch()
+        return page
+
+    def _page_mode(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        hint = QLabel(self.dialog.t("wizard_mode_hint"))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.safe_check = QCheckBox(self.dialog.t("wizard_safe_label"))
+        self.safe_check.setChecked(self.dialog._as_bool(
+            self.dialog.settings.get("safe_mode", False), False
+        ))
+        self.safe_check.setToolTip(self.dialog.t("tip_safe_mode"))
+        self.write_check = QCheckBox(self.dialog.t("wizard_write_label"))
+        self.write_check.setChecked(self.dialog._as_bool(
+            self.dialog.settings.get("allow_write_tools", False), False
+        ))
+        self.write_check.setToolTip(self.dialog.t("tip_allow_write_tools"))
+        layout.addWidget(self.safe_check)
+        layout.addWidget(self.write_check)
+        layout.addStretch()
+        return page
+
+    def _page_privacy(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        hint = QLabel(self.dialog.t("wizard_privacy_hint"))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        text = QLabel(self.dialog.t("wizard_privacy_text"))
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(text)
+        layout.addStretch()
+        return page
+
+    # ----------------------------- навигация ------------------------------
+
+    def _show_page(self, index: int) -> None:
+        self._page = max(0, min(index, len(self.pages) - 1))
+        for i, page in enumerate(self.pages):
+            page.setVisible(i == self._page)
+        self.back_btn.setVisible(self._page > 0)
+        last = self._page == len(self.pages) - 1
+        self.next_btn.setText(
+            self.dialog.t("wizard_finish") if last
+            else self.dialog.t("wizard_next")
+        )
+
+    def _next(self) -> None:
+        if self._page == len(self.pages) - 1:
+            self._finish()
+            return
+        self._show_page(self._page + 1)
+
+    def _prev(self) -> None:
+        self._show_page(self._page - 1)
+
+    # ----------------------------- проверки -------------------------------
+
+    def _set_check_busy(self, busy: bool) -> None:
+        for btn in (getattr(self, "check_btn", None),
+                    getattr(self, "toolcall_btn", None)):
+            if btn is not None:
+                try:
+                    btn.setEnabled(not busy)
+                except Exception:
+                    pass
+
+    def _run_check(self, function, on_ok, on_err) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._check_callbacks = (on_ok, on_err)
+        self._set_check_busy(True)
+        self.conn_status.setText(self.dialog.t("wizard_checking"))
+        self._worker = Worker(function)
+        self._worker.finished.connect(self._on_check_finished)
+        self._worker.error.connect(self._on_check_error)
+        self._worker.start()
+
+    def _on_check_finished(self, result) -> None:
+        self._set_check_busy(False)
+        callbacks = self._check_callbacks or (None, None)
+        if callbacks[0] is not None:
+            callbacks[0](result)
+
+    def _on_check_error(self, message) -> None:
+        self._set_check_busy(False)
+        callbacks = self._check_callbacks or (None, None)
+        if callbacks[1] is not None:
+            callbacks[1](str(message))
+
+    def _wizard_llm(self) -> LLMClient:
+        settings = self.dialog.settings
+        return LLMClient(
+            self.provider.currentText(),
+            self.url_edit.text().strip(),
+            self.model_edit.text().strip()
+            or str(settings.get("llm_model", "")),
+            self.key_edit.text(),
+            timeout=self.dialog._as_int(settings.get("llm_timeout"), 120),
+            max_tokens=1024,
+            lang=self.dialog._lang,
+        )
+
+    def _check_connection(self) -> None:
+        provider = self.provider.currentText()
+        url = self.url_edit.text().strip()
+        key = self.key_edit.text()
+        if not url:
+            self.conn_status.setText(self.dialog.t("wizard_no_url"))
+            return
+
+        def fetch():
+            return fetch_model_list(provider, url, key)
+
+        def on_ok(models):
+            models = models or []
+            if models:
+                self.model_combo.clear()
+                self.model_combo.addItems(models)
+                self.model_combo.setVisible(True)
+                self.conn_status.setText(
+                    self.dialog.t("wizard_conn_ok", count=len(models))
+                )
+            else:
+                self.model_combo.setVisible(False)
+                self.conn_status.setText(self.dialog.t("wizard_conn_ok_empty"))
+
+        def on_err(message):
+            self.model_combo.setVisible(False)
+            self.conn_status.setText(
+                self.dialog.t("wizard_conn_fail", err=str(message)[:120])
+            )
+
+        self._run_check(fetch, on_ok, on_err)
+
+    def _toolcall_test(self) -> None:
+        url = self.url_edit.text().strip()
+        if not url:
+            self.conn_status.setText(self.dialog.t("wizard_no_url"))
+            return
+        try:
+            llm = self._wizard_llm()
+        except Exception as exc:
+            self.conn_status.setText(
+                self.dialog.t("wizard_conn_fail", err=safe_error(exc))
+            )
+            return
+
+        def run():
+            return test_tool_calling(llm)
+
+        def on_ok(result):
+            if isinstance(result, dict) and result.get("ok"):
+                self.conn_status.setText(self.dialog.t("wizard_toolcall_ok"))
+            else:
+                detail = ""
+                if isinstance(result, dict):
+                    detail = str(result.get("detail", ""))[:120]
+                self.conn_status.setText(
+                    self.dialog.t("wizard_toolcall_fail", detail=detail)
+                )
+
+        def on_err(message):
+            self.conn_status.setText(
+                self.dialog.t("wizard_conn_fail", err=str(message)[:120])
+            )
+
+        self._run_check(run, on_ok, on_err)
+
+    def _on_model_picked(self, name: str) -> None:
+        name = (name or "").strip()
+        if name:
+            self.model_edit.setText(name)
+
+    # ----------------------------- завершение -----------------------------
+
+    def _finish(self) -> None:
+        values = wizard_apply_values(
+            self.dialog.settings,
+            self.provider.currentText(),
+            self.url_edit.text(),
+            self.model_edit.text(),
+            self.key_edit.text(),
+            self.safe_check.isChecked(),
+            self.write_check.isChecked(),
+        )
+        # в настройки идут только известные ключи
+        values = {k: v for k, v in values.items() if k in DEFAULTS}
+        for key, value in values.items():
+            self.dialog._set_setting(key, value)
+        self.dialog.settings.update(values)
+        self._sync_dialog_widgets()
+        QMessageBox.information(self, self.dialog.t("wizard_title"),
+                                self.dialog.t("wizard_saved"))
+        self.accept()
+
+    def _sync_dialog_widgets(self) -> None:
+        """Отражаем значения мастера в виджетах основного диалога."""
+        d = self.dialog
+        widgets = getattr(d, "widgets", {}) or {}
+
+        provider_widget = widgets.get("provider")
+        if provider_widget is not None:
+            try:
+                idx = provider_widget.findText(
+                    str(d.settings.get("llm_provider", ""))
+                )
+                if idx >= 0:
+                    provider_widget.setCurrentIndex(idx)
+            except Exception:
+                pass
+
+        for key, attr in (
+            ("llm_url", "llm_url"),
+            ("llm_model", "llm_model"),
+            ("llm_api_key", "llm_key"),
+        ):
+            edit = getattr(d, attr, None)
+            if edit is not None:
+                try:
+                    edit.setText(str(d.settings.get(key, "")))
+                except Exception:
+                    pass
+
+        safe_check = getattr(d, "safe_mode_check", None)
+        if safe_check is not None:
+            try:
+                safe_check.setChecked(bool(d.settings.get("safe_mode", False)))
+            except Exception:
+                pass
+
+        write_check = getattr(d, "allow_write_check", None)
+        if write_check is not None:
+            try:
+                write_check.setChecked(
+                    bool(d.settings.get("allow_write_tools", False))
+                )
+            except Exception:
+                pass
 
 # ---------------------------------------------------------------------------
 # MO2 plugin
@@ -10112,6 +12122,11 @@ if mobase:
             super().__init__()
             self.organizer = None
             self.parent_widget = None
+            # P1-8: диспетчер mobase-вызовов; GUI-получатель (MainDialog)
+            # привязывается в attach_dialog_dispatcher при создании диалога.
+            self.dispatcher = MainThreadDispatcher(
+                debug=os.environ.get("MO2LLM_DEBUG_THREADS", "")
+                .strip().lower() in ("1", "true", "yes", "on"))
             self.dialog: Optional[MainDialog] = None
             self.mcp = MCPClient()
             self.embedded_tools: Optional[EmbeddedMCPTools] = None
@@ -10120,6 +12135,46 @@ if mobase:
             self._disposed = False
             self._atexit_registered = False
             self._mcp_watchdog_stop = threading.Event()
+
+        def ensure_started(self) -> None:
+            """P1-6: идемпотентно поднимает сервисы (вызывается из execute()).
+            Закрытие окна больше не гасит bridge/MCP, но bridge мог не стартовать
+            при init() (порт занят), а desired-серверы — упасть после последнего
+            прохода watchdog. Повторное открытие окна гарантированно восстанавливает:
+            HTTP-мост, watchdog и внешние MCP-серверы с desired=True и
+            running=False. Идемпотентно: живые сервисы не трогаются."""
+            if getattr(self, "_disposed", False):
+                return
+            try:
+                if self.bridge.server is None:
+                    self.bridge.start()
+            except Exception as exc:
+                log_error(f"ensure bridge: {safe_error(exc)}")
+            try:
+                self._start_mcp_watchdog()
+            except Exception as exc:
+                log_error(f"ensure watchdog: {safe_error(exc)}")
+            try:
+                servers = list(getattr(self.mcp, "servers", {}).items())
+            except Exception:
+                servers = []
+            for name, server in servers:
+                try:
+                    if self.mcp.is_embedded(name):
+                        continue
+                    if server.desired and not server.running:
+                        log_info(f"ensure_started: restarting MCP '{name}'")
+                        self.mcp.start(name)
+                except Exception as exc:
+                    log_error(f"ensure mcp '{name}': {safe_error(exc)}")
+
+        def _ensure_started_safe(self) -> None:
+            """Обёртка для фонового потока: ensure_started не должен ронять
+            окно, а его ошибки — видны в логе."""
+            try:
+                self.ensure_started()
+            except Exception as exc:
+                log_error(f"ensure_started: {safe_error(exc)}")
 
         def _shutdown(self) -> None:
             """Единственный реальный cleanup-путь. MO2 НЕ вызывает dispose():
@@ -10174,8 +12229,16 @@ if mobase:
             except Exception as exc:
                 log_error(f"bridge_token save: {safe_error(exc)}")
 
+        def attach_dialog_dispatcher(self, dialog: "MainDialog") -> "MainThreadDispatcher":
+            """P1-8: GUI-получателем диспетчера mobase-вызовов служит диалог."""
+            self.dispatcher.attach_receiver(dialog)
+            return self.dispatcher
+
         def init(self, organizer) -> bool:
-            self.organizer = organizer
+            # P1-8: ставим защищённый прокси — все modList()/pluginList()/
+            # getMod()/setState() идут через диспетчер, рабочие потоки
+            # получают снимки плоских данных.
+            self.organizer = GuardedOrganizer(self.dispatcher, organizer)
             self.embedded_tools = EmbeddedMCPTools(self)
             self.mcp_server_obj = EmbeddedMCPServer(self.embedded_tools)
             self.mcp.attach_embedded(self.mcp_server_obj)
@@ -10253,7 +12316,11 @@ if mobase:
             return t("plugin_description", self._lang())
 
         def version(self):
-            return mobase.VersionInfo(2, 3, 0)
+            # P2-5: единственный источник версии — VERSION (шапка, User-Agent,
+            # MCP SERVER_VERSION и здесь не должны расходиться)
+            parts = [int(p) for p in VERSION.split(".")[:3]]
+            parts += [0] * (3 - len(parts))
+            return mobase.VersionInfo(*parts)
 
         def settings(self):
             return [
@@ -10273,6 +12340,16 @@ if mobase:
                 mobase.PluginSetting("mcp_servers", "MCP servers JSON", "[]"),
                 mobase.PluginSetting("auto_tools", "Enable LLM auto tool calling", True),
                 mobase.PluginSetting(
+                    "allow_write_tools",
+                    "Allow LLM to propose profile changes (each still needs confirmation)",
+                    False,
+                ),
+                mobase.PluginSetting(
+                    "safe_mode",
+                    "Safe mode: refuse LLM profile changes",
+                    False,
+                ),
+                mobase.PluginSetting(
                     "enrich_descriptions",
                     "Fetch mod descriptions from Nexus and web",
                     True,
@@ -10281,6 +12358,11 @@ if mobase:
                     "llm_max_tokens",
                     "LLM max tokens",
                     DEFAULTS["llm_max_tokens"],
+                ),
+                mobase.PluginSetting(
+                    "setup_done",
+                    "First-run setup wizard completed",
+                    False,
                 ),
             ]
 
@@ -10313,9 +12395,28 @@ if mobase:
                         self.dialog.retranslate_ui()
                 except Exception as exc:
                     log_error(f"execute language sync: {safe_error(exc)}")
+            # P1-6: гарантируем подъём сервисов, но не блокируем GUI —
+            # перезапуск MCP-серверов может занять секунды (handshake,
+            # таймауты). ensure_started идемпотентен и дёшев, когда всё живо.
+            try:
+                threading.Thread(
+                    target=self._ensure_started_safe,
+                    daemon=True,
+                    name="services-ensure",
+                ).start()
+            except Exception as exc:
+                log_error(f"execute ensure thread: {safe_error(exc)}")
             self.dialog.show()
             self.dialog.raise_()
             self.dialog.activateWindow()
+            # Идея 16: первый запуск (setup_done не выставлен) — открываем
+            # мастер настройки; повторное открытие не мешает, т.к. после
+            # «Завершить» настройка становится True.
+            try:
+                if not self.dialog.settings.get("setup_done", False):
+                    self.dialog.open_setup_wizard()
+            except Exception as exc:
+                log_error(f"execute setup wizard: {safe_error(exc)}")
             return True
 
         def display(self) -> None:

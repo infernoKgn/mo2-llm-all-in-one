@@ -1,0 +1,31 @@
+# Runtime data and local secrets
+*.log
+*.log.*
+*.bak-*
+.mo2-local/
+nexus_cache.json
+probe_cache.json
+patch_manifest.json
+audit_log.jsonl
+llm_credentials.dat
+policies/generated/
+exports/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Local research and scratch probes
+docs/raw/
+tools/
+
+# Build artifacts
+dist/
+build/
+*.zip
+*.exe
